@@ -17,6 +17,8 @@
 
 use arrow::array::NullBufferBuilder;
 use arrow::buffer::NullBuffer;
+use datafusion_common::Result;
+use datafusion_expr::GroupSelection;
 
 /// Builder for an (optional) null mask
 ///
@@ -70,6 +72,23 @@ impl MaybeNullBufferBuilder {
     /// Return a NullBuffer representing the accumulated nulls so far
     pub fn build(mut self) -> Option<NullBuffer> {
         self.nulls.finish()
+    }
+
+    /// Returns a null buffer for `selection` without changing this builder.
+    pub fn build_preserving(
+        &self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Option<NullBuffer>> {
+        selection.validate_num_groups(self.nulls.len())?;
+        if self.nulls.as_slice().is_none() {
+            return Ok(None);
+        }
+
+        let mut selected = NullBufferBuilder::new(selection.len());
+        for index in selection.iter() {
+            selected.append(self.nulls.is_valid(index));
+        }
+        Ok(selected.finish())
     }
 
     /// Returns a NullBuffer representing the first `n` rows accumulated so far
