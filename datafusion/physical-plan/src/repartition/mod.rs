@@ -2206,6 +2206,7 @@ impl RepartitionExec {
         // and per-partition constants no longer hold.
         if input.output_partitioning().partition_count() > 1 {
             eq_properties.clear_orderings();
+            eq_properties.clear_groupings();
             // Clear the constants first: an ordering added while they hold
             // implies orderings that hold only within each input partition.
             eq_properties.clear_per_partition_constants();
@@ -2678,6 +2679,38 @@ mod tests {
         LexOrdering, PhysicalSortExpr, RangePartitioning, SplitPoint,
     };
     use insta::assert_snapshot;
+
+    #[test]
+    fn grouping_is_cleared_only_when_input_partitions_are_merged() -> Result<()> {
+        let input = crate::test::mem_exec(2);
+        let grouping = col("i", &input.schema())?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            input.try_with_grouping_information(vec![vec![Arc::clone(&grouping)]])?,
+        );
+        assert!(
+            input
+                .equivalence_properties()
+                .grouping_satisfy([Arc::clone(&grouping)])?
+        );
+        let repartition =
+            RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2))?;
+        let properties = repartition.properties().equivalence_properties();
+        assert!(properties.geq_class().is_empty());
+        assert!(!properties.grouping_satisfy([grouping])?);
+
+        // Splitting one stream preserves contiguity in each output subsequence.
+        let input = crate::test::mem_exec(1);
+        let grouping = col("i", &input.schema())?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            input.try_with_grouping_information(vec![vec![Arc::clone(&grouping)]])?,
+        );
+        let repartition =
+            RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2))?;
+        let properties = repartition.properties().equivalence_properties();
+        assert_eq!(properties.geq_class().len(), 1);
+        assert!(properties.grouping_satisfy([grouping])?);
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct UnboundedTestPartition {
