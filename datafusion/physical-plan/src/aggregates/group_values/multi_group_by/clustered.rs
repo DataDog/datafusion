@@ -22,12 +22,12 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_ord::partition::partition;
 use datafusion_common::{Result, not_impl_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
-use datafusion_expr::{EmitTo, GroupSelection};
+use datafusion_expr::EmitTo;
 
 use super::{GroupColumn, GroupValuesColumn};
 use crate::aggregates::group_values::GroupValues;
 
-/// Columnar group keys for input fully ordered by all grouping expressions.
+/// Columnar group keys for input fully clustered by all grouping expressions.
 ///
 /// Equal keys must be contiguous across input batches. Within a batch Arrow's
 /// partition kernel finds those runs. Only the first run can continue the last
@@ -37,13 +37,13 @@ use crate::aggregates::group_values::GroupValues;
 /// This removes hashing and hash-table storage, but does not change the dense
 /// group-id or emission contracts. In particular, `First(n)` shifts the remaining
 /// keys and their ids together. Partially ordered inputs must use a hash table.
-pub(crate) struct GroupValuesOrdered {
+pub(crate) struct GroupValuesClustered {
     schema: SchemaRef,
     columns: Vec<Box<dyn GroupColumn>>,
     new_groups: Vec<usize>,
 }
 
-impl GroupValuesOrdered {
+impl GroupValuesClustered {
     /// Types for which adjacent Arrow equality agrees with GROUP BY equality.
     /// Keep single-column specializations and floats/nested/encoded keys on the
     /// established path until their semantics and performance are validated.
@@ -74,7 +74,7 @@ impl GroupValuesOrdered {
     pub(crate) fn try_new(schema: SchemaRef) -> Result<Self> {
         if !Self::supports_schema(&schema) {
             return not_impl_err!(
-                "Unsupported schema for fully ordered group values: {schema}"
+                "Unsupported schema for fully clustered group values: {schema}"
             );
         }
         let columns = GroupValuesColumn::<true>::build_group_columns(&schema)?;
@@ -86,7 +86,7 @@ impl GroupValuesOrdered {
     }
 }
 
-impl GroupValues for GroupValuesOrdered {
+impl GroupValues for GroupValuesClustered {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         groups.clear();
         let ranges = partition(cols)?.ranges();
@@ -153,24 +153,9 @@ impl GroupValues for GroupValuesOrdered {
         })
     }
 
-    fn values_preserving(
-        &mut self,
-        selection: GroupSelection<'_>,
-    ) -> Result<Vec<ArrayRef>> {
-        selection.validate_num_groups(self.len())?;
-        self.columns
-            .iter()
-            .map(|column| column.values_preserving(selection))
-            .collect()
-    }
-
-    fn supports_values_preserving(&self) -> bool {
-        true
-    }
-
     fn clear_shrink(&mut self, num_rows: usize) {
         self.columns = GroupValuesColumn::<true>::build_group_columns(&self.schema)
-            .expect("schema validated by GroupValuesOrdered::try_new");
+            .expect("schema validated by GroupValuesClustered::try_new");
         self.new_groups.clear();
         self.new_groups.shrink_to(num_rows);
     }
@@ -184,7 +169,6 @@ mod tests {
     use arrow::array::{Array, BooleanArray, Int32Array, Int64Array, StringArray};
     use arrow::compute::{cast, take};
     use arrow::datatypes::Field;
-    use datafusion_expr::GroupSelection;
 
     use super::*;
 
@@ -263,7 +247,7 @@ mod tests {
                 for batch_size in [1, 2, 7, 8, 63, 1024] {
                     for emit_limit in [0, 1, 17, usize::MAX] {
                         let mut ordered =
-                            GroupValuesOrdered::try_new(Arc::clone(&schema))?;
+                            GroupValuesClustered::try_new(Arc::clone(&schema))?;
                         let mut hashed =
                             GroupValuesColumn::<true>::try_new(Arc::clone(&schema))?;
                         let mut actual = Vec::new();
@@ -281,11 +265,6 @@ mod tests {
                                 "{key_type:?}, batch={batch_size}, offset={offset}, descending={descending}"
                             );
                             assert_eq!(ordered.len(), hashed.len());
-                            let selection = GroupSelection::all(ordered.len());
-                            assert_eq!(
-                                ordered.values_preserving(selection)?,
-                                hashed.values_preserving(selection)?
-                            );
                             // A zero-row batch must neither forget the boundary
                             // key nor leave stale group ids in the output buffer.
                             let empty = batch
@@ -329,18 +308,20 @@ mod tests {
                 Field::new("a", DataType::Int32, false),
                 Field::new("b", data_type, true),
             ]);
-            assert!(!GroupValuesOrdered::supports_schema(&schema));
+            assert!(!GroupValuesClustered::supports_schema(&schema));
         }
-        assert!(!GroupValuesOrdered::supports_schema(&Schema::new(vec![
+        assert!(!GroupValuesClustered::supports_schema(&Schema::new(vec![
             Field::new("a", DataType::Int32, false)
         ])));
     }
 
     #[tokio::test]
     async fn ordered_single_and_partial_final_match_unordered_execution() -> Result<()> {
-        use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+        use crate::aggregates::{
+            AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
+        };
         use crate::test::TestMemoryExec;
-        use crate::{ExecutionPlan, InputOrderMode, collect};
+        use crate::{ExecutionPlan, collect};
         use arrow::compute::{SortOptions, take_record_batch};
         use arrow::record_batch::RecordBatch;
         use arrow::row::{RowConverter, SortField};
@@ -437,7 +418,10 @@ mod tests {
                             Arc::clone(&schema),
                         )?;
                         if sorted {
-                            assert_eq!(plan.input_order_mode(), &InputOrderMode::Sorted);
+                            assert_eq!(
+                                plan.group_clustering_mode(),
+                                &GroupClusteringMode::Full
+                            );
                         }
                         let plan: Arc<dyn ExecutionPlan> = if two_stage {
                             let plan = AggregateExec::try_new(
@@ -450,8 +434,8 @@ mod tests {
                             )?;
                             if sorted {
                                 assert_eq!(
-                                    plan.input_order_mode(),
-                                    &InputOrderMode::Sorted
+                                    plan.group_clustering_mode(),
+                                    &GroupClusteringMode::Full
                                 );
                             }
                             Arc::new(plan)
