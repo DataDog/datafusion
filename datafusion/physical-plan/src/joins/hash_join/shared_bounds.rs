@@ -48,7 +48,7 @@ use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::Notify;
 
 /// Represents the minimum and maximum values for a specific column.
@@ -253,6 +253,10 @@ pub(crate) struct SharedBuildAccumulator {
     /// result, then broadcasts), so late subscribers simply re-check the
     /// state under the mutex and return immediately.
     completion_notify: Notify,
+    /// Wakes synchronous waiters (e.g. the adaptive filter releaser entering
+    /// `SampleRight` waiting for a competing finalizer) once
+    /// [`AccumulatorState::completion`] transitions to [`CompletionState::Ready`].
+    completion_condvar: Condvar,
     /// Dynamic filter for pushdown to probe side
     dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
     /// Right side join expressions needed for creating filter expressions
@@ -270,6 +274,10 @@ pub(crate) struct SharedBuildAccumulator {
     /// Null-aware anti join (`NOT IN`). A probe-side NULL must reach the join so its
     /// three-valued logic can collapse the result, so the pushed filter keeps NULL rows.
     null_aware: bool,
+    #[cfg(test)]
+    before_finish_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    before_wait_finalizing_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -431,6 +439,7 @@ impl SharedBuildAccumulator {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            completion_condvar: Condvar::new(),
             dynamic_filter,
             on_right,
             repartition_random_state,
@@ -438,6 +447,10 @@ impl SharedBuildAccumulator {
             probe_range_partitioning,
             null_equality,
             null_aware,
+            #[cfg(test)]
+            before_finish_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_wait_finalizing_hook: Mutex::new(None),
         }
     }
 
@@ -477,6 +490,73 @@ impl SharedBuildAccumulator {
         if let Some(finalize_input) = finalize_input {
             self.finish(finalize_input);
         }
+    }
+
+    /// Cancels all remaining pending partitions in `Partitioned` mode and waits
+    /// until finalization (including `dynamic_filter.mark_complete()`) has
+    /// transitioned to [`CompletionState::Ready`].
+    ///
+    /// Used when adaptive sampling enters `SampleRight` so `SampleRight` is
+    /// never published while a competing finalizer is still between claiming
+    /// `Finalizing` and calling `mark_complete()`.
+    pub(crate) fn cancel_all_partitions_and_wait(&self) {
+        let finalize_input = {
+            let mut guard = self.inner.lock();
+            match &mut guard.data {
+                AccumulatedBuildData::Partitioned {
+                    partitions,
+                    completed_partitions,
+                } => {
+                    for slot in partitions.iter_mut() {
+                        if matches!(slot, PartitionStatus::Pending) {
+                            *slot = PartitionStatus::CanceledUnknown;
+                            *completed_partitions += 1;
+                        }
+                    }
+                }
+                AccumulatedBuildData::CollectLeft { .. } => return,
+            }
+            self.take_finalize_input_if_ready(&mut guard)
+        };
+
+        if let Some(finalize_input) = finalize_input {
+            self.finish(finalize_input);
+            return;
+        }
+
+        let mut guard = self.inner.lock();
+        while !matches!(guard.completion, CompletionState::Ready(_)) {
+            #[cfg(test)]
+            if matches!(guard.completion, CompletionState::Finalizing) {
+                let hook = self.before_wait_finalizing_hook.lock().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            self.completion_condvar.wait(&mut guard);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_finish_hook(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.before_finish_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_wait_finalizing_hook(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.before_wait_finalizing_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_filter_complete_for_test(&self) -> bool {
+        use futures::FutureExt;
+        self.dynamic_filter.wait_complete().now_or_never().is_some()
     }
 
     fn store_build_data(
@@ -545,9 +625,10 @@ impl SharedBuildAccumulator {
             partitions,
             completed_partitions,
         } = &mut guard.data
-            && matches!(partitions[partition_id], PartitionStatus::Pending)
+            && let Some(slot) = partitions.get_mut(partition_id)
+            && matches!(slot, PartitionStatus::Pending)
         {
-            partitions[partition_id] = PartitionStatus::CanceledUnknown;
+            *slot = PartitionStatus::CanceledUnknown;
             *completed_partitions += 1;
         }
     }
@@ -582,12 +663,21 @@ impl SharedBuildAccumulator {
     }
 
     fn finish(&self, finalize_input: FinalizeInput) {
+        #[cfg(test)]
+        {
+            let hook = self.before_finish_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
         let result = self.build_filter(finalize_input).map_err(Arc::new);
         self.dynamic_filter.mark_complete();
 
         let mut guard = self.inner.lock();
         guard.completion = CompletionState::Ready(result);
         drop(guard);
+        self.completion_condvar.notify_all();
         self.completion_notify.notify_waiters();
     }
 
@@ -693,12 +783,19 @@ impl SharedBuildAccumulator {
                     }
                 }
 
-                let filter_expr = if has_canceled_unknown
+                if has_canceled_unknown
                     && real_partition_ids.is_empty()
                     && empty_partition_ids.is_empty()
                 {
-                    lit(true)
-                } else if !has_canceled_unknown && real_partition_ids.is_empty() {
+                    // Every partition was canceled; `lit(true)` already admits NULL keys,
+                    // so bypass `preserve_probe_nulls`.
+                    self.dynamic_filter.update(lit(true))?;
+                    return Ok(());
+                }
+
+                let filter_expr = if !has_canceled_unknown
+                    && real_partition_ids.is_empty()
+                {
                     lit(false)
                 } else if !has_canceled_unknown
                     && real_partition_ids.len() == 1
@@ -869,6 +966,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
             completion: CompletionState::Pending,
         }),
         completion_notify: Notify::new(),
+        completion_condvar: Condvar::new(),
         dynamic_filter,
         on_right: vec![],
         repartition_random_state: SeededRandomState::with_seed(1),
@@ -876,6 +974,8 @@ pub(super) fn make_partitioned_accumulator_for_test(
         probe_range_partitioning: None,
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
+        before_finish_hook: Mutex::new(None),
+        before_wait_finalizing_hook: Mutex::new(None),
     }
 }
 
@@ -934,6 +1034,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            completion_condvar: Condvar::new(),
             dynamic_filter,
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
@@ -941,6 +1042,8 @@ mod tests {
             probe_range_partitioning: None,
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
+            before_finish_hook: Mutex::new(None),
+            before_wait_finalizing_hook: Mutex::new(None),
         }
     }
 
@@ -1413,6 +1516,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            completion_condvar: Condvar::new(),
             dynamic_filter: Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true))),
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
@@ -1420,6 +1524,8 @@ mod tests {
             probe_range_partitioning: None,
             null_equality,
             null_aware,
+            before_finish_hook: Mutex::new(None),
+            before_wait_finalizing_hook: Mutex::new(None),
         }
     }
 
@@ -1512,5 +1618,21 @@ mod tests {
         // depend on the build content.
         let widened = acc.preserve_probe_nulls(lit(true), false).unwrap();
         assert_eq!(format!("{widened}").matches("IS NULL").count(), 1);
+    }
+
+    #[test]
+    fn partitioned_all_canceled_publishes_literal_true_without_null_wrapper() {
+        let probe_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let on_right: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("a", 0))];
+        let acc = null_equal_accumulator(probe_schema, on_right);
+
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            PartitionStatus::CanceledUnknown,
+        ]))
+        .unwrap();
+
+        let expr = current_expr(&acc);
+        assert_literal_bool(&expr, true);
     }
 }
