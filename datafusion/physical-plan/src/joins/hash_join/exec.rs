@@ -32,12 +32,17 @@ use crate::filter_pushdown::{
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
+use crate::joins::hash_join::adaptive::{
+    AdaptiveBuildCoordinator, AdaptiveMetrics, AdaptiveState, BuildPrefix, Claim,
+    DeferredBuildArgs, Reason, SideBuf, Ticket,
+};
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::shared_bounds::{
     ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
 };
 use crate::joins::hash_join::stream::{
-    BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
+    BuildReportHandle, BuildSide, BuildSideInitialState, HashJoinStream,
+    HashJoinStreamState,
 };
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
 use crate::joins::utils::{
@@ -781,13 +786,18 @@ pub struct HashJoinExec {
     fetch: Option<usize>,
 }
 
+struct BuildGeneration {
+    accumulator: Arc<SharedBuildAccumulator>,
+    adaptive: Option<Arc<AdaptiveBuildCoordinator>>,
+}
+
 #[derive(Clone)]
 struct HashJoinExecDynamicFilter {
     /// Dynamic filter that we'll update with the results of the build side once that is done.
     filter: Arc<DynamicFilterPhysicalExpr>,
-    /// Build accumulator to collect build-side information (hash maps and/or bounds) from each partition.
-    /// It is lazily initialized during execution to make sure we use the actual execution time partition counts.
-    build_accumulator: OnceLock<Arc<SharedBuildAccumulator>>,
+    /// Shared per-generation build accumulator and optional adaptive coordinator.
+    /// Lazily initialized during execution to use the actual runtime partition counts.
+    generation: OnceLock<Arc<BuildGeneration>>,
 }
 
 impl fmt::Debug for HashJoinExec {
@@ -1000,11 +1010,31 @@ impl HashJoinExec {
         }
         self.dynamic_filter = Some(HashJoinExecDynamicFilter {
             filter,
-            // Initialize with an empty accumulator which will be lazily populated
-            // during execution.
-            build_accumulator: OnceLock::new(),
+            // The per-plan generation is initialized lazily when dynamic filter pushdown is enabled.
+            generation: OnceLock::new(),
         });
         Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(super) fn adaptive_coordinator_for_test(
+        &self,
+    ) -> Option<Arc<AdaptiveBuildCoordinator>> {
+        self.dynamic_filter
+            .as_ref()
+            .and_then(|df| df.generation.get())
+            .and_then(|g| g.adaptive.as_ref().map(Arc::clone))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_dynamic_filter_for_test(
+        &mut self,
+        filter: Arc<DynamicFilterPhysicalExpr>,
+    ) {
+        self.dynamic_filter = Some(HashJoinExecDynamicFilter {
+            filter,
+            generation: OnceLock::new(),
+        });
     }
 
     /// Calculate order preservation flags for this hash join.
@@ -1457,10 +1487,10 @@ impl ExecutionPlan for HashJoinExec {
             .with_category(MetricCategory::Rows)
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, partition);
 
-        // Initialize build_accumulator lazily with runtime partition counts (only if enabled)
-        // Use RepartitionExec's random state (seeds: 0,0,0,0) for partition routing
+        // Initialize generation lazily with runtime partition counts (only if enabled).
+        // Use RepartitionExec's random state (seeds: 0,0,0,0) for partition routing.
         let repartition_random_state = REPARTITION_RANDOM_STATE;
-        let build_accumulator = enable_dynamic_filter_pushdown
+        let generation = enable_dynamic_filter_pushdown
             .then(|| {
                 self.dynamic_filter.as_ref().map(|df| {
                     let filter = Arc::clone(&df.filter);
@@ -1469,79 +1499,59 @@ impl ExecutionPlan for HashJoinExec {
                         .iter()
                         .map(|(_, right_expr)| Arc::clone(right_expr))
                         .collect::<Vec<_>>();
-                    Some(Arc::clone(df.build_accumulator.get_or_init(|| {
-                        Arc::new(SharedBuildAccumulator::new_from_partition_mode(
-                            self.mode,
-                            self.left.as_ref(),
-                            self.right.as_ref(),
-                            filter,
-                            on_right,
-                            repartition_random_state,
-                            self.null_equality,
-                            self.null_aware,
-                        ))
-                    })))
+                    Arc::clone(df.generation.get_or_init(|| {
+                        let accumulator =
+                            Arc::new(SharedBuildAccumulator::new_from_partition_mode(
+                                self.mode,
+                                self.left.as_ref(),
+                                self.right.as_ref(),
+                                filter,
+                                on_right,
+                                repartition_random_state,
+                                self.null_equality,
+                                self.null_aware,
+                            ));
+
+                        let opts = context.session_config().options();
+                        let b_cap =
+                            opts.execution.hash_join_adaptive_build_side_threshold_bytes;
+                        let adaptive_eligible = b_cap > 0
+                            && opts.optimizer.join_reordering
+                            && opts.execution.hash_join_buffering_capacity == 0
+                            && self.mode == PartitionMode::Partitioned
+                            && !self.null_aware
+                            && self.fetch.is_none()
+                            && self.properties().output_ordering().is_none()
+                            && !self.left.boundedness().is_unbounded()
+                            && !self.right.boundedness().is_unbounded()
+                            && matches!(
+                                self.join_type,
+                                JoinType::Inner
+                                    | JoinType::Left
+                                    | JoinType::LeftSemi
+                                    | JoinType::RightSemi
+                                    | JoinType::LeftAnti
+                            );
+
+                        let adaptive = adaptive_eligible.then(|| {
+                            AdaptiveBuildCoordinator::new(
+                                left_partitions,
+                                b_cap,
+                                context.session_config().batch_size(),
+                                &accumulator,
+                                &self.metrics,
+                            )
+                        });
+
+                        Arc::new(BuildGeneration {
+                            accumulator,
+                            adaptive,
+                        })
+                    }))
                 })
             })
-            .flatten()
             .flatten();
 
-        let left_fut = match self.mode {
-            PartitionMode::CollectLeft => self.left_fut.try_once(|| {
-                let left_stream = self.left.execute(0, Arc::clone(&context))?;
-
-                let reservation =
-                    MemoryConsumer::new("HashJoinInput").register(context.memory_pool());
-
-                Ok(collect_left_input(
-                    self.random_state.random_state().clone(),
-                    left_stream,
-                    on_left.clone(),
-                    join_metrics.clone(),
-                    reservation,
-                    need_produce_result_in_final(self.join_type),
-                    self.right().output_partitioning().partition_count(),
-                    enable_dynamic_filter_pushdown,
-                    Arc::clone(context.session_config().options()),
-                    self.null_equality,
-                    array_map_created_count,
-                ))
-            })?,
-            PartitionMode::Partitioned => {
-                let left_stream = self.left.execute(partition, Arc::clone(&context))?;
-
-                let reservation =
-                    MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
-                        .register(context.memory_pool());
-                OnceFut::new(collect_left_input(
-                    self.random_state.random_state().clone(),
-                    left_stream,
-                    on_left.clone(),
-                    join_metrics.clone(),
-                    reservation,
-                    need_produce_result_in_final(self.join_type),
-                    1,
-                    enable_dynamic_filter_pushdown,
-                    Arc::clone(context.session_config().options()),
-                    self.null_equality,
-                    array_map_created_count,
-                ))
-            }
-            PartitionMode::Auto => {
-                return plan_err!(
-                    "Invalid HashJoinExec, unsupported PartitionMode {:?} in execute()",
-                    PartitionMode::Auto
-                );
-            }
-        };
-
-        let batch_size = context.session_config().batch_size();
-
-        // we have the batches and the hash map with their keys. We can how create a stream
-        // over the right that uses this information to issue new batches.
-        let right_stream = self.right.execute(partition, context)?;
-
-        // update column indices to reflect the projection
         let column_indices_after_projection = match self.projection.as_ref() {
             Some(projection) => projection
                 .iter()
@@ -1556,6 +1566,170 @@ impl ExecutionPlan for HashJoinExec {
             .map(|(_, right_expr)| Arc::clone(right_expr))
             .collect::<Vec<_>>();
 
+        let batch_size = context.session_config().batch_size();
+
+        let claim = generation
+            .as_ref()
+            .and_then(|g| g.adaptive.as_ref())
+            .map(|coord| coord.claim(partition));
+
+        let (right_stream, state, build_side, build_report, adaptive) = if let Some(
+            Claim::Adaptive(ticket),
+        ) = claim
+        {
+            // Guard child `execute()` calls so a synchronous error or unwind abandons
+            // the ticket first and then obeys the detach invariant if a sibling
+            // entered `ReleasingFilter`/`SampleRight` concurrently.
+            struct ExecuteGuard {
+                ticket: Option<Ticket>,
+                build_report: Option<BuildReportHandle>,
+            }
+
+            impl ExecuteGuard {
+                fn into_parts(mut self) -> (Ticket, BuildReportHandle) {
+                    (
+                        self.ticket.take().expect("ticket present"),
+                        self.build_report.take().expect("build_report present"),
+                    )
+                }
+            }
+
+            impl Drop for ExecuteGuard {
+                fn drop(&mut self) {
+                    let Some(ticket) = self.ticket.take() else {
+                        return;
+                    };
+                    let _ = ticket.abandon(Reason::Abandoned);
+                    if let Some(mut build_report) = self.build_report.take() {
+                        if ticket.is_filter_released() {
+                            build_report.detach_without_cancel();
+                        } else {
+                            build_report.cancel_pending();
+                        }
+                    }
+                }
+            }
+
+            let build_accumulator = if ticket.is_filter_released() {
+                None
+            } else {
+                generation.as_ref().map(|g| Arc::clone(&g.accumulator))
+            };
+            let guard = ExecuteGuard {
+                ticket: Some(ticket),
+                build_report: Some(BuildReportHandle::new(
+                    partition,
+                    self.mode,
+                    build_accumulator,
+                )),
+            };
+            let left_stream = self.left.execute(partition, Arc::clone(&context))?;
+            let right_stream = self.right.execute(partition, Arc::clone(&context))?;
+            let (ticket, build_report) = guard.into_parts();
+
+            let left_res = MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
+                .register(context.memory_pool());
+            let right_res = MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
+                .register(context.memory_pool());
+
+            let rx = ticket.subscribe();
+            let adaptive_state = AdaptiveState {
+                h: ticket,
+                rx,
+                left: left_stream,
+                lb: SideBuf::new(left_res),
+                rb: SideBuf::new(right_res),
+                wait: None,
+                on_left,
+                build_args: DeferredBuildArgs {
+                    config: Arc::clone(context.session_config().options()),
+                    array_map_created_count,
+                },
+                entered_sample_right: false,
+                metrics: AdaptiveMetrics::new(partition, &self.metrics),
+            };
+
+            (
+                right_stream,
+                HashJoinStreamState::AdaptiveSample,
+                BuildSide::Deferred,
+                build_report,
+                Some(Box::new(adaptive_state)),
+            )
+        } else {
+            let detached = matches!(claim, Some(Claim::StockDetached));
+            let build_accumulator = if detached {
+                None
+            } else {
+                generation.as_ref().map(|g| Arc::clone(&g.accumulator))
+            };
+            let compute_dynamic_filters = enable_dynamic_filter_pushdown && !detached;
+            let build_report =
+                BuildReportHandle::new(partition, self.mode, build_accumulator);
+
+            let left_fut = match self.mode {
+                PartitionMode::CollectLeft => self.left_fut.try_once(|| {
+                    let left_stream = self.left.execute(0, Arc::clone(&context))?;
+
+                    let reservation = MemoryConsumer::new("HashJoinInput")
+                        .register(context.memory_pool());
+
+                    Ok(collect_left_input(
+                        self.random_state.random_state().clone(),
+                        BuildPrefix::empty(reservation),
+                        left_stream,
+                        on_left.clone(),
+                        join_metrics.clone(),
+                        need_produce_result_in_final(self.join_type),
+                        self.right().output_partitioning().partition_count(),
+                        compute_dynamic_filters,
+                        Arc::clone(context.session_config().options()),
+                        self.null_equality,
+                        array_map_created_count,
+                    ))
+                })?,
+                PartitionMode::Partitioned => {
+                    let left_stream =
+                        self.left.execute(partition, Arc::clone(&context))?;
+
+                    let reservation =
+                        MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
+                            .register(context.memory_pool());
+                    OnceFut::new(collect_left_input(
+                        self.random_state.random_state().clone(),
+                        BuildPrefix::empty(reservation),
+                        left_stream,
+                        on_left.clone(),
+                        join_metrics.clone(),
+                        need_produce_result_in_final(self.join_type),
+                        1,
+                        compute_dynamic_filters,
+                        Arc::clone(context.session_config().options()),
+                        self.null_equality,
+                        array_map_created_count,
+                    ))
+                }
+                PartitionMode::Auto => {
+                    return plan_err!(
+                        "Invalid HashJoinExec, unsupported PartitionMode {:?} in execute()",
+                        PartitionMode::Auto
+                    );
+                }
+            };
+
+            // we have the batches and the hash map with their keys. We can how create a stream
+            // over the right that uses this information to issue new batches.
+            let right_stream = self.right.execute(partition, context)?;
+
+            (
+                right_stream,
+                HashJoinStreamState::WaitBuildSide,
+                BuildSide::Initial(BuildSideInitialState { left_fut }),
+                build_report,
+                None,
+            )
+        };
+
         Ok(Box::pin(HashJoinStream::new(
             partition,
             self.schema(),
@@ -1567,15 +1741,16 @@ impl ExecutionPlan for HashJoinExec {
             join_metrics,
             column_indices_after_projection,
             self.null_equality,
-            HashJoinStreamState::WaitBuildSide,
-            BuildSide::Initial(BuildSideInitialState { left_fut }),
+            state,
+            build_side,
             batch_size,
             vec![],
             self.right.output_ordering().is_some(),
-            build_accumulator,
+            build_report,
             self.mode,
             self.null_aware,
             self.fetch,
+            adaptive,
         )))
     }
 
@@ -1810,7 +1985,7 @@ impl ExecutionPlan for HashJoinExec {
                     .builder()
                     .with_dynamic_filter(Some(HashJoinExecDynamicFilter {
                         filter: dynamic_filter,
-                        build_accumulator: OnceLock::new(),
+                        generation: OnceLock::new(),
                     }))
                     .build_exec()?;
                 result = result.with_updated_node(new_node);
@@ -2159,28 +2334,51 @@ struct BuildSideState {
 }
 
 impl BuildSideState {
-    /// Create a new BuildSideState with optional accumulators for bounds computation
-    fn try_new(
+    /// Create a new BuildSideState seeded with a pre-sampled [`BuildPrefix`].
+    fn try_new_with_prefix(
         metrics: BuildProbeJoinMetrics,
-        reservation: MemoryReservation,
+        prefix: BuildPrefix,
         on_left: Vec<Arc<dyn PhysicalExpr>>,
         schema: &SchemaRef,
-        should_compute_dynamic_filters: bool,
+        should_compute_bounds: bool,
     ) -> Result<Self> {
+        let mut bounds_accumulators = should_compute_bounds
+            .then(|| {
+                on_left
+                    .into_iter()
+                    .map(|expr| CollectLeftAccumulator::try_new(expr, schema))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+
+        let mut num_rows = 0usize;
+        for batch in &prefix.batches {
+            if let Some(ref mut accumulators) = bounds_accumulators {
+                for accumulator in accumulators {
+                    accumulator.update_batch(batch)?;
+                }
+            }
+            num_rows += batch.num_rows();
+        }
+
+        let prefix_mem = prefix.reservation.size();
+        if prefix_mem > 0 {
+            metrics.build_mem_used.add(prefix_mem);
+        }
+        if !prefix.batches.is_empty() {
+            metrics.build_input_batches.add(prefix.batches.len());
+        }
+        if num_rows > 0 {
+            metrics.build_input_rows.add(num_rows);
+        }
+
         Ok(Self {
-            batches: Vec::new(),
-            num_rows: 0,
+            batches: prefix.batches,
+            num_rows,
             metrics,
-            reservation,
-            memory_counter: RecordBatchMemoryCounter::new(),
-            bounds_accumulators: should_compute_dynamic_filters
-                .then(|| {
-                    on_left
-                        .into_iter()
-                        .map(|expr| CollectLeftAccumulator::try_new(expr, schema))
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?,
+            reservation: prefix.reservation,
+            memory_counter: prefix.counter,
+            bounds_accumulators,
         })
     }
 }
@@ -2227,12 +2425,12 @@ fn should_collect_min_max_for_perfect_hash(
 /// `JoinLeftData` containing the hash map, consolidated batch, join key values,
 /// visited indices bitmap, and computed bounds (if requested).
 #[expect(clippy::too_many_arguments)]
-async fn collect_left_input(
+pub(super) async fn collect_left_input(
     random_state: RandomState,
+    prefix: BuildPrefix,
     left_stream: SendableRecordBatchStream,
     on_left: Vec<PhysicalExprRef>,
     metrics: BuildProbeJoinMetrics,
-    reservation: MemoryReservation,
     with_visited_indices_bitmap: bool,
     probe_threads_count: usize,
     should_compute_dynamic_filters: bool,
@@ -2245,9 +2443,9 @@ async fn collect_left_input(
     let should_collect_min_max_for_phj =
         should_collect_min_max_for_perfect_hash(&on_left, &schema)?;
 
-    let initial = BuildSideState::try_new(
+    let initial = BuildSideState::try_new_with_prefix(
         metrics,
-        reservation,
+        prefix,
         on_left.clone(),
         &schema,
         should_compute_dynamic_filters || should_collect_min_max_for_phj,
@@ -2807,7 +3005,7 @@ mod tests {
         )?;
         join.dynamic_filter = Some(HashJoinExecDynamicFilter {
             filter: Arc::clone(&dynamic_filter),
-            build_accumulator: OnceLock::new(),
+            generation: OnceLock::new(),
         });
 
         Ok((join, dynamic_filter))
