@@ -34,7 +34,7 @@ use datafusion_physical_expr_common::physical_expr::{
     DynHash, PhysicalExpr, PhysicalExprRef,
 };
 
-use crate::joins::Map;
+use crate::joins::{Map, ReservedMap};
 
 /// RandomState wrapper that preserves the seed used to create it.
 ///
@@ -261,8 +261,8 @@ pub struct HashTableLookupExpr {
     on_columns: Vec<PhysicalExprRef>,
     /// Random state for hashing (with seeds preserved for serialization)
     random_state: SeededRandomState,
-    /// Map to check against (hash table or array map)
-    map: Arc<Map>,
+    /// Map to check against (hash table or array map), with its reservation
+    map: Arc<ReservedMap>,
     /// Description for display
     description: String,
 }
@@ -283,12 +283,34 @@ impl HashTableLookupExpr {
         map: Arc<Map>,
         description: String,
     ) -> Self {
+        Self::new_reserved(
+            on_columns,
+            random_state,
+            Arc::new(ReservedMap::unreserved(map)),
+            description,
+        )
+    }
+
+    /// [`Self::new`] for a join's map, whose memory stays reserved while the
+    /// lookup holds it.
+    pub(crate) fn new_reserved(
+        on_columns: Vec<PhysicalExprRef>,
+        random_state: SeededRandomState,
+        map: Arc<ReservedMap>,
+        description: String,
+    ) -> Self {
         Self {
             on_columns,
             random_state,
             map,
             description,
         }
+    }
+
+    /// Identifies the map by the inner [`Map`], which every wrapper of the
+    /// same map shares.
+    fn map_ptr(&self) -> *const Map {
+        std::ptr::from_ref::<Map>(&self.map)
     }
 }
 impl std::fmt::Debug for HashTableLookupExpr {
@@ -316,7 +338,7 @@ impl Hash for HashTableLookupExpr {
         // hash maps to have the same content in practice.
         // Theoretically this is a public API and users could create identical hash maps,
         // but that seems unlikely and not worth paying the cost of deep comparison all the time.
-        Arc::as_ptr(&self.map).hash(state);
+        self.map_ptr().hash(state);
     }
 }
 
@@ -332,7 +354,7 @@ impl PartialEq for HashTableLookupExpr {
         self.on_columns == other.on_columns
             && self.description == other.description
             && self.random_state.seed() == other.random_state.seed()
-            && Arc::ptr_eq(&self.map, &other.map)
+            && std::ptr::eq(self.map_ptr(), other.map_ptr())
     }
 }
 
@@ -353,7 +375,7 @@ impl PhysicalExpr for HashTableLookupExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(HashTableLookupExpr::new(
+        Ok(Arc::new(HashTableLookupExpr::new_reserved(
             children,
             self.random_state.clone(),
             Arc::clone(&self.map),
@@ -373,7 +395,8 @@ impl PhysicalExpr for HashTableLookupExpr {
         // Evaluate columns
         let join_keys = evaluate_columns(&self.on_columns, batch)?;
 
-        match self.map.as_ref() {
+        let map: &Map = &self.map;
+        match map {
             Map::HashMap(map) => {
                 with_hashes(&join_keys, self.random_state.random_state(), |hashes| {
                     let array = map.contain_hashes(hashes);

@@ -44,7 +44,7 @@ use crate::joins::utils::{
     OnceAsync, OnceFut, asymmetric_join_output_partitioning, reorder_output_after_swap,
     swap_join_projection, update_hash,
 };
-use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
+use crate::joins::{JoinOn, JoinOnRef, PartitionMode, ReservedMap, SharedBitmapBuilder};
 use crate::metrics::{Count, MetricBuilder, MetricCategory};
 use crate::projection::{
     EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
@@ -194,9 +194,9 @@ fn try_create_array_map(
 
 /// HashTable and input data for the left (build side) of a join
 pub(super) struct JoinLeftData {
-    /// The hash table with indices into `batch`
-    /// Arc is used to allow sharing with SharedBuildAccumulator for hash map pushdown
-    pub(super) map: Arc<Map>,
+    /// The hash table with indices into `batch`, charged to its own
+    /// reservation because it is also shared with dynamic filters.
+    pub(super) map: Arc<ReservedMap>,
     /// The input rows for the build side
     batch: RecordBatch,
     /// The build side on expressions values
@@ -2287,7 +2287,7 @@ async fn collect_left_input(
         batches,
         num_rows,
         metrics,
-        mut reservation,
+        reservation,
         bounds_accumulators,
         memory_counter: _,
     } = state;
@@ -2304,13 +2304,16 @@ async fn collect_left_input(
         _ => None,
     };
 
+    // Bound before the map so error paths release the map before its charge.
+    let mut map_reservation = reservation.new_empty();
+
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
             &bounds,
             &schema,
             &batches,
             &on_left,
-            &mut reservation,
+            &mut map_reservation,
             config.execution.perfect_hash_join_small_build_threshold,
             config.execution.perfect_hash_join_min_key_density,
             null_equality,
@@ -2331,13 +2334,13 @@ async fn collect_left_input(
             let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > u32::MAX as usize {
                 let estimated_hashtable_size =
                     estimate_memory_size::<(u64, u64)>(num_rows, fixed_size_u64)?;
-                reservation.try_grow(estimated_hashtable_size)?;
+                map_reservation.try_grow(estimated_hashtable_size)?;
                 metrics.build_mem_used.add(estimated_hashtable_size);
                 Box::new(JoinHashMapU64::with_capacity(num_rows))
             } else {
                 let estimated_hashtable_size =
                     estimate_memory_size::<(u32, u64)>(num_rows, fixed_size_u32)?;
-                reservation.try_grow(estimated_hashtable_size)?;
+                map_reservation.try_grow(estimated_hashtable_size)?;
                 metrics.build_mem_used.add(estimated_hashtable_size);
                 Box::new(JoinHashMapU32::with_capacity(num_rows))
             };
@@ -2386,7 +2389,7 @@ async fn collect_left_input(
         BooleanBufferBuilder::new(0)
     };
 
-    let map = Arc::new(join_hash_map);
+    let map = Arc::new(ReservedMap::new(join_hash_map, map_reservation));
 
     let membership = if num_rows == 0 {
         PushdownStrategy::Empty
@@ -2499,6 +2502,7 @@ mod tests {
         exec_err, internal_err,
     };
     use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
@@ -2509,6 +2513,129 @@ mod tests {
     use insta::{allow_duplicates, assert_snapshot};
     use rstest::*;
     use rstest_reuse::*;
+
+    /// Runs `join` partition 0 under a pool of `pool_size` bytes with IN-list
+    /// pushdown off, so the dynamic filter holds the build map.
+    async fn execute_with_pool(
+        join: &Arc<dyn ExecutionPlan>,
+        pool_size: usize,
+    ) -> Result<(Arc<dyn MemoryPool>, usize)> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+        let mut config = SessionConfig::new();
+        config
+            .options_mut()
+            .optimizer
+            .hash_join_inlist_pushdown_max_size = 0;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_runtime(runtime)
+                .with_session_config(config),
+        );
+        let batches = common::collect(join.execute(0, task_ctx)?).await?;
+        Ok((pool, batches.iter().map(|b| b.num_rows()).sum()))
+    }
+
+    fn int64_key_table(keys: Vec<i64>) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let column = Arc::new(Int64Array::from(keys)) as ArrayRef;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
+        Ok(TestMemoryExec::try_new_exec(&[vec![batch]], schema, None)? as _)
+    }
+
+    fn int64_key_on(plan: &Arc<dyn ExecutionPlan>) -> Result<JoinOn> {
+        let schema = plan.schema();
+        Ok(vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )])
+    }
+
+    /// The dynamic filter shares the build map and can outlive the join's
+    /// stream and plan, so the map stays reserved until the last holder drops
+    /// it, not only until the partition's stream ends.
+    #[rstest]
+    #[tokio::test]
+    async fn build_map_stays_reserved_with_dynamic_filter(
+        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
+        mode: PartitionMode,
+    ) -> Result<()> {
+        // Sparse keys, so the build side is a hash map rather than an array map.
+        let keys = (0..200).map(|i| i * 10_000).collect::<Vec<i64>>();
+        let build = int64_key_table(keys.clone())?;
+        let on = int64_key_on(&build)?;
+        let probe = int64_key_table(vec![0, 500_000, 1_500_000])?;
+        let (join, filter) = hash_join_with_dynamic_filter_and_mode(
+            build,
+            probe,
+            on,
+            JoinType::Inner,
+            mode,
+        )?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+
+        let (pool, rows) = execute_with_pool(&join, 1 << 20).await?;
+        assert_eq!(rows, 3);
+
+        let build_mem_used = join
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .unwrap()
+            .as_usize();
+        let map_bytes =
+            estimate_memory_size::<(u32, u64)>(keys.len(), size_of::<JoinHashMapU32>())?;
+        let expected = match mode {
+            // The stream is gone; only the map is still held.
+            PartitionMode::Partitioned => map_bytes,
+            PartitionMode::CollectLeft => build_mem_used,
+            PartitionMode::Auto => unreachable!(),
+        };
+        assert_eq!(pool.reserved(), expected);
+
+        // The filter is the last holder.
+        drop(join);
+        assert_eq!(pool.reserved(), map_bytes);
+        drop(filter);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Dense keys build an `ArrayMap`, which is charged to the map's own
+    /// reservation in `try_create_array_map` rather than the build's.
+    #[rstest]
+    #[tokio::test]
+    async fn array_map_stays_reserved_with_dynamic_filter(
+        #[values(PartitionMode::CollectLeft, PartitionMode::Partitioned)]
+        mode: PartitionMode,
+    ) -> Result<()> {
+        let build = int64_key_table((0..20_000).collect())?;
+        let on = int64_key_on(&build)?;
+        let probe = int64_key_table(vec![0, 5, 15])?;
+        let (join, filter) = hash_join_with_dynamic_filter_and_mode(
+            build,
+            probe,
+            on,
+            JoinType::Inner,
+            mode,
+        )?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+
+        let (pool, rows) = execute_with_pool(&join, 1 << 22).await?;
+        assert_eq!(rows, 3);
+        assert_phj_used(&join.metrics().unwrap(), true);
+
+        drop(join);
+        assert_eq!(
+            pool.reserved(),
+            ArrayMap::estimate_memory_size(0, 19_999, 20_000)
+        );
+        drop(filter);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct PartitionedTestExec {
