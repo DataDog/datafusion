@@ -107,7 +107,7 @@ pub struct ParquetMetricSet {
     pub predicate_creation_errors: Count,
     /// Pages skipped because row-group statistics proved a full match.
     pub page_index_pages_skipped_by_fully_matched: Count,
-    /// Page-index loads skipped because row-group statistics made them unnecessary.
+    /// Page-index loads skipped because row-group pruning made them unnecessary.
     pub page_index_load_skipped: Count,
     baseline_metrics: Arc<BaselineMetrics>,
 }
