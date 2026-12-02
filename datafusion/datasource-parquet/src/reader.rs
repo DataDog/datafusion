@@ -26,8 +26,9 @@ use datafusion_datasource::PartitionedFile;
 use datafusion_execution::cache::cache_manager::FileMetadata;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 
+use futures::FutureExt;
+use futures::TryFutureExt;
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -35,23 +36,8 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 use std::any::Any;
 use std::fmt::Debug;
-use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
-
-/// Byte-gap threshold for coalescing adjacent range requests, matching
-/// `object_store::OBJECT_STORE_COALESCE_DEFAULT`.
-pub(crate) const COALESCE_RANGE_THRESHOLD: u64 = 1024 * 1024;
-
-/// Maximum span (in bytes) of a single coalesced range fetch. Ranges whose
-/// merged span would exceed this limit are fetched separately instead of
-/// chained together across gaps; an oversized single requested range still
-/// runs solo as a 1-range fetch.
-const MAX_COALESCED_RANGE_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Maximum number of concurrent range fetches per `get_byte_ranges` call,
-/// matching `object_store`'s default `ObjectStore::get_ranges` concurrency.
-const MAX_CONCURRENT_RANGE_FETCHES: usize = 10;
 
 /// Interface for reading Apache Parquet files.
 ///
@@ -263,10 +249,9 @@ impl AsyncFileReader for ParquetFileReader {
         if let Err(err) = validate_ranges(&ranges) {
             return futures::future::ready(Err(err)).boxed();
         }
-        // `bytes_scanned` counts logical requested bytes (matching `get_bytes`),
-        // not coalesced over-read gap bytes. Rejecting logical-total `usize`
-        // overflow before mutating metrics or issuing fetches prevents wrapping
-        // (e.g. `[0..u64::MAX, 0..1]` from a nonzero starting count).
+        // Rejecting invalid ranges and logical-total `usize` overflow before
+        // mutating metrics or issuing fetches prevents wrapping (e.g.
+        // `[0..u64::MAX, 0..1]` from a nonzero starting count).
         let Some(total) = ranges.iter().try_fold(0usize, |acc, r| {
             usize::try_from(r.end - r.start)
                 .ok()
@@ -279,19 +264,10 @@ impl AsyncFileReader for ParquetFileReader {
         };
         self.file_metrics.add_bytes_scanned(total);
         async move {
-            let store = &self.store;
-            let location = &self.partitioned_file.object_meta.location;
-            coalesce_ranges_checked(
-                &ranges,
-                |range| {
-                    store
-                        .get_range(location, range)
-                        .map_err(|e| ParquetError::External(Box::new(e)))
-                },
-                COALESCE_RANGE_THRESHOLD,
-                MAX_COALESCED_RANGE_BYTES,
-            )
-            .await
+            self.store
+                .get_ranges(&self.partitioned_file.object_meta.location, &ranges)
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))
         }
         .boxed()
     }
@@ -380,121 +356,6 @@ fn validate_ranges(ranges: &[Range<u64>]) -> parquet::errors::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Coalesces nearby byte ranges into merged fetches with bounded span length,
-/// bounded concurrency, and explicit bounds checks before slicing.
-///
-/// Unlike `object_store`'s default `ObjectStore::get_ranges` coalescer (which
-/// clamps `end` to `buf.len()` without validating `start`), this helper returns
-/// [`ParquetError::EOF`] whenever a coalesced fetch returns fewer bytes than
-/// required to slice any requested range. Zero-length ranges (`start == end`)
-/// are skipped during fetching and yield [`Bytes::new()`] at their original
-/// positions.
-async fn coalesce_ranges_checked<F, Fut>(
-    ranges: &[Range<u64>],
-    fetch: F,
-    coalesce: u64,
-    max_coalesced_range_bytes: u64,
-) -> parquet::errors::Result<Vec<Bytes>>
-where
-    F: FnMut(Range<u64>) -> Fut,
-    Fut: Future<Output = parquet::errors::Result<Bytes>>,
-{
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    validate_ranges(ranges)?;
-
-    let fetch_ranges = merge_ranges(ranges, coalesce, max_coalesced_range_bytes);
-    if fetch_ranges.is_empty() {
-        return Ok(vec![Bytes::new(); ranges.len()]);
-    }
-
-    let fetched: Vec<Bytes> = futures::stream::iter(fetch_ranges.iter().cloned())
-        .map(fetch)
-        .buffered(MAX_CONCURRENT_RANGE_FETCHES)
-        .try_collect()
-        .await?;
-
-    ranges
-        .iter()
-        .map(|range| {
-            if range.is_empty() {
-                return Ok(Bytes::new());
-            }
-
-            let idx = fetch_ranges.partition_point(|v| v.start <= range.start) - 1;
-            let fetch_range = &fetch_ranges[idx];
-            let buf = &fetched[idx];
-
-            let start =
-                usize::try_from(range.start - fetch_range.start).map_err(|_| {
-                    ParquetError::EOF(format!(
-                        "Coalesced range start {} overflows usize for fetched range {:?}",
-                        range.start, fetch_range
-                    ))
-                })?;
-            let end = usize::try_from(range.end - fetch_range.start).map_err(|_| {
-                ParquetError::EOF(format!(
-                    "Coalesced range end {} overflows usize for fetched range {:?}",
-                    range.end, fetch_range
-                ))
-            })?;
-            if start > buf.len() || end > buf.len() {
-                return Err(ParquetError::EOF(format!(
-                    "Short read for range {range:?} within coalesced fetch \
-                     {fetch_range:?}: got {} bytes, needed at least {end}",
-                    buf.len()
-                )));
-            }
-            Ok(buf.slice(start..end))
-        })
-        .collect()
-}
-
-/// Returns a sorted list of ranges covering every non-empty range in `ranges`,
-/// merging adjacent ranges when they are separated by at most `coalesce` bytes
-/// and the merged span stays within `max_coalesced_range_bytes`.
-///
-/// Zero-length ranges (`start == end`) are omitted. Any range already contained
-/// within the current coalesced span is absorbed without growing the span. A
-/// single requested range larger than `max_coalesced_range_bytes` is preserved
-/// as a solo fetch.
-fn merge_ranges(
-    ranges: &[Range<u64>],
-    coalesce: u64,
-    max_coalesced_range_bytes: u64,
-) -> Vec<Range<u64>> {
-    let mut sorted: Vec<Range<u64>> =
-        ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
-    if sorted.is_empty() {
-        return Vec::new();
-    }
-    // Sort ascending by start, and descending by end on ties so any range with
-    // the same start as an earlier range is wholly contained and absorbed.
-    sorted.sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
-
-    let mut merged = Vec::with_capacity(sorted.len());
-    let mut cur = sorted[0].clone();
-
-    for next in sorted.into_iter().skip(1) {
-        if next.end <= cur.end {
-            continue;
-        }
-        if next.start <= cur.end.saturating_add(coalesce)
-            && next.end.saturating_sub(cur.start) <= max_coalesced_range_bytes
-        {
-            cur.end = next.end;
-        } else {
-            merged.push(cur);
-            cur = next;
-        }
-    }
-    merged.push(cur);
-
-    merged
 }
 
 #[cfg(test)]
@@ -594,223 +455,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_coalesce_ranges_checked_ordering_duplicates_and_gaps() {
-        let data: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
-        let data_bytes = Bytes::from(data);
-        let fetched_ranges = Mutex::new(Vec::new());
-
-        // Unsorted, duplicated, overlapping, and separated by a gap > threshold (100).
-        let requested = vec![600..650, 10..30, 10..30, 20..50, 620..640];
-        let result = coalesce_ranges_checked(
-            &requested,
-            |range| {
-                fetched_ranges.lock().unwrap().push(range.clone());
-                let slice =
-                    data_bytes.slice((range.start as usize)..(range.end as usize));
-                async move { Ok(slice) }
-            },
-            100,
-            MAX_COALESCED_RANGE_BYTES,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            *fetched_ranges.lock().unwrap(),
-            vec![10..50, 600..650],
-            "ranges within gap threshold should merge while distant ranges stay separate"
-        );
-        assert_eq!(result.len(), requested.len());
-        for (range, bytes) in requested.iter().zip(result.iter()) {
-            assert_eq!(
-                bytes.as_ref(),
-                &data_bytes[(range.start as usize)..(range.end as usize)],
-                "output order and contents must match requested range {range:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_coalesce_ranges_checked_empty_duplicate_and_inverted_ranges() {
-        let data: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
-        let data_bytes = Bytes::from(data);
-
-        // Mixed empty, non-empty, and duplicate ranges. The empty range 300..300
-        // sits between 10..30 and 600..650 and must neither be fetched nor act
-        // as a bridge across the 570-byte gap (coalesce = 400).
-        let fetched_ranges = Mutex::new(Vec::new());
-        let requested = vec![
-            0..0,
-            600..650,
-            300..300,
-            10..30,
-            10..10,
-            10..30,
-            u64::MAX..u64::MAX,
-            620..640,
-            650..650,
-        ];
-        let result = coalesce_ranges_checked(
-            &requested,
-            |range| {
-                fetched_ranges.lock().unwrap().push(range.clone());
-                let slice =
-                    data_bytes.slice((range.start as usize)..(range.end as usize));
-                async move { Ok(slice) }
-            },
-            400,
-            MAX_COALESCED_RANGE_BYTES,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            *fetched_ranges.lock().unwrap(),
-            vec![10..30, 600..650],
-            "empty ranges must not trigger fetches or bridge distant non-empty ranges"
-        );
-        assert_eq!(result.len(), requested.len());
-        for (range, bytes) in requested.iter().zip(result.iter()) {
-            if range.is_empty() {
-                assert!(
-                    bytes.is_empty(),
-                    "empty range {range:?} must yield Bytes::new()"
-                );
-            } else {
-                assert_eq!(
-                    bytes.as_ref(),
-                    &data_bytes[(range.start as usize)..(range.end as usize)],
-                    "non-empty range {range:?} must match exact backing slice"
-                );
-            }
-        }
-
-        // All-empty input must issue zero backing fetches.
-        let empty_fetches = Mutex::new(Vec::new());
-        let empty_result = coalesce_ranges_checked(
-            &[0..0, 42..42, u64::MAX..u64::MAX],
-            |range| {
-                empty_fetches.lock().unwrap().push(range);
-                async { Ok(Bytes::new()) }
-            },
-            100,
-            MAX_COALESCED_RANGE_BYTES,
-        )
-        .await
-        .unwrap();
-        assert!(empty_fetches.lock().unwrap().is_empty());
-        assert_eq!(empty_result, vec![Bytes::new(), Bytes::new(), Bytes::new()]);
-
-        // Inverted range mixed with valid/empty ranges must error with zero fetches.
-        let inverted_fetches = Mutex::new(Vec::new());
-        let inverted = Range { start: 30, end: 10 };
-        let err = coalesce_ranges_checked(
-            &[0..0, 10..20, inverted],
-            |range| {
-                inverted_fetches.lock().unwrap().push(range);
-                async { Ok(Bytes::new()) }
-            },
-            100,
-            MAX_COALESCED_RANGE_BYTES,
-        )
-        .await
-        .expect_err("inverted range must fail");
-        assert!(matches!(err, ParquetError::General(_)));
-        assert!(inverted_fetches.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_coalesce_ranges_checked_bounds_max_span_and_oversized_singletons() {
-        // 24 small ranges spaced 950 KiB apart (just under 1 MiB) would chain
-        // into a ~22 MiB single read without MAX_COALESCED_RANGE_BYTES.
-        let step: u64 = 950 * 1024;
-        let range_len: u64 = 64;
-        let num_ranges: u64 = 24;
-        let file_size = ((num_ranges - 1) * step + range_len) as usize;
-        let mut raw = vec![0u8; file_size];
-        let mut requested = Vec::with_capacity(num_ranges as usize);
-        for i in 0..num_ranges {
-            let start = i * step;
-            let end = start + range_len;
-            for (j, byte) in raw[(start as usize)..(end as usize)].iter_mut().enumerate()
-            {
-                *byte = ((i as usize + j) % 251) as u8;
-            }
-            requested.push(start..end);
-        }
-
-        let inner = Arc::new(InMemory::new());
-        let path = Path::from("spaced_ranges.parquet");
-        inner
-            .put(&path, Bytes::from(raw.clone()).into())
-            .await
-            .unwrap();
-
-        let (recording_store, recorded_ranges) = RecordingRangeStore::new(inner);
-        let store: Arc<dyn ObjectStore> = Arc::new(recording_store);
-        let metrics_set = ExecutionPlanMetricsSet::new();
-        let file_metrics =
-            ParquetMetricSet::new(0, "spaced_ranges.parquet", &metrics_set);
-        let file =
-            PartitionedFile::new("spaced_ranges.parquet".to_string(), file_size as u64);
-        let mut reader = ParquetFileReader::new(file_metrics, store, file);
-
-        let buffers = reader.get_byte_ranges(requested.clone()).await.unwrap();
-        assert_eq!(buffers.len(), requested.len());
-        for (range, buf) in requested.iter().zip(buffers.iter()) {
-            assert_eq!(
-                buf.as_ref(),
-                &raw[(range.start as usize)..(range.end as usize)]
-            );
-        }
-
-        let fetched = recorded_ranges.lock().unwrap().clone();
-        assert!(
-            fetched.len() > 1,
-            "24 closely spaced ranges must split into multiple backing fetches, got {fetched:?}"
-        );
-        for span in &fetched {
-            let len = span.end - span.start;
-            assert!(
-                len <= MAX_COALESCED_RANGE_BYTES,
-                "backing-store get_range span {span:?} ({len} bytes) exceeded MAX_COALESCED_RANGE_BYTES ({MAX_COALESCED_RANGE_BYTES})"
-            );
-        }
-
-        // Oversized singletons (> max_coalesced_range_bytes) run solo without
-        // merging into adjacent ranges, while contained/overlapping ranges stay
-        // properly addressable.
-        let small_data =
-            Bytes::from((0..300).map(|i| (i % 251) as u8).collect::<Vec<_>>());
-        let solo_fetches = Mutex::new(Vec::new());
-        let req = vec![0..150, 20..50, 155..180, 10..170];
-        let out = coalesce_ranges_checked(
-            &req,
-            |range| {
-                solo_fetches.lock().unwrap().push(range.clone());
-                let slice =
-                    small_data.slice((range.start as usize)..(range.end as usize));
-                async move { Ok(slice) }
-            },
-            20,
-            100,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            *solo_fetches.lock().unwrap(),
-            vec![0..150, 10..170, 155..180],
-            "oversized ranges must not expand by merging neighbors"
-        );
-        for (range, buf) in req.iter().zip(out.iter()) {
-            assert_eq!(
-                buf.as_ref(),
-                &small_data[(range.start as usize)..(range.end as usize)]
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn test_get_byte_ranges_validates_before_metrics_and_rejects_overflow() {
         let inner = Arc::new(InMemory::new());
         let path = Path::from("metrics_safety.parquet");
@@ -879,41 +523,6 @@ mod tests {
         assert_eq!(
             recorded_ranges.lock().unwrap().as_slice(),
             std::slice::from_ref(&first_range)
-        );
-    }
-
-    #[tokio::test]
-    async fn test_coalesce_ranges_checked_short_read_returns_eof_without_panic() {
-        // Object is truncated so the coalesced fetch returns fewer bytes than
-        // the start offset of the second range (which panics in object_store's
-        // default coalescer when slicing `start..end.min(buf.len())`).
-        let store = Arc::new(InMemory::new());
-        let path = Path::from("truncated.parquet");
-        let truncated_data = Bytes::from(vec![42u8; 50]);
-        store.put(&path, truncated_data.into()).await.unwrap();
-
-        let metrics_set = ExecutionPlanMetricsSet::new();
-        let file_metrics = ParquetMetricSet::new(0, "truncated.parquet", &metrics_set);
-        let file = PartitionedFile::new("truncated.parquet".to_string(), 500);
-        let mut reader = ParquetFileReader::new(file_metrics, store, file);
-
-        let err = reader
-            .get_byte_ranges(vec![10..30, 100..200])
-            .await
-            .expect_err("short coalesced read must return EOF instead of panicking");
-        assert!(
-            matches!(err, ParquetError::EOF(_)),
-            "expected ParquetError::EOF, got: {err:?}"
-        );
-
-        let invalid_range = Range { start: 30, end: 10 };
-        let invalid_err = reader
-            .get_byte_ranges(Vec::from([invalid_range]))
-            .await
-            .expect_err("inverted byte range must return Err");
-        assert!(
-            matches!(invalid_err, ParquetError::General(_)),
-            "expected ParquetError::General, got: {invalid_err:?}"
         );
     }
 }
