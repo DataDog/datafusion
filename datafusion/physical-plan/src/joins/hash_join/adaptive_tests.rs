@@ -26,14 +26,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arrow::array::{ArrayRef, Int32Array, StringArray};
+#[cfg(not(feature = "force_hash_collisions"))]
+use arrow::array::ArrayRef;
+use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+#[cfg(not(feature = "force_hash_collisions"))]
+use datafusion_common::DataFusionError;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, exec_err,
+    JoinSide, JoinType, NullEquality, Result, ScalarValue, exec_err,
 };
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
@@ -51,23 +55,31 @@ use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalExprRef, PhysicalSortExpr,
 };
 use futures::future::join_all;
+#[cfg(not(feature = "force_hash_collisions"))]
 use futures::task::{ArcWake, waker_ref};
 use futures::{FutureExt, Stream, StreamExt};
+#[cfg(not(feature = "force_hash_collisions"))]
 use parking_lot::Mutex;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
+#[cfg(not(feature = "force_hash_collisions"))]
+use tokio::sync::Semaphore;
 
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::filter::FilterExecBuilder;
+#[cfg(not(feature = "force_hash_collisions"))]
 use crate::hash_utils::create_hashes;
+#[cfg(not(feature = "force_hash_collisions"))]
 use crate::joins::hash_join::adaptive::{
-    Decision, GateReleaseGuard, Phase, Reason, ReplayStream, SideBuf, TestGate,
-    install_filter_release_pause,
+    Decision, GateReleaseGuard, Phase, Reason, TestGate, install_filter_release_pause,
 };
+use crate::joins::hash_join::adaptive::{ReplayStream, SideBuf};
 use crate::joins::hash_join::exec::HashJoinExec;
 use crate::joins::utils::{ColumnIndex, JoinFilter};
 use crate::joins::{JoinOn, PartitionMode};
 use crate::metrics::MetricsSet;
-use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
+#[cfg(not(feature = "force_hash_collisions"))]
+use crate::repartition::REPARTITION_RANDOM_STATE;
+use crate::repartition::RepartitionExec;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
     PlanProperties, RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
@@ -75,6 +87,7 @@ use crate::{
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(feature = "force_hash_collisions"))]
 const GATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Wraps a [`GreedyMemoryPool`] while recording peak reserved bytes.
@@ -148,6 +161,7 @@ fn is_literal_true(expr: &Arc<dyn PhysicalExpr>) -> bool {
 
 /// Finds a deterministic `i32` key `>= start` that hashes to `target_part` under
 /// `REPARTITION_RANDOM_STATE` with `num_partitions` partitions.
+#[cfg(not(feature = "force_hash_collisions"))]
 fn key_for_partition_from(target_part: usize, num_partitions: usize, start: i32) -> i32 {
     let mut hash_buf = [0u64; 1];
     for candidate in start..start.saturating_add(100_000) {
@@ -166,6 +180,7 @@ fn key_for_partition_from(target_part: usize, num_partitions: usize, start: i32)
     panic!("failed to find key for partition {target_part}/{num_partitions}");
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 fn key_for_partition(target_part: usize, num_partitions: usize) -> i32 {
     key_for_partition_from(target_part, num_partitions, 1)
 }
@@ -430,11 +445,13 @@ impl VecStream {
         self
     }
 
+    #[cfg(not(feature = "force_hash_collisions"))]
     fn with_poll_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
         self.poll_counter = Some(counter);
         self
     }
 
+    #[cfg(not(feature = "force_hash_collisions"))]
     fn with_on_first_poll(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_first_poll = Some(cb);
         self
@@ -481,6 +498,7 @@ enum Step {
     Wait(Arc<Notify>),
     Sleep(Duration),
     WaitFilterComplete(Arc<DynamicFilterPhysicalExpr>),
+    #[cfg(not(feature = "force_hash_collisions"))]
     NotifyThenWait {
         signal: Arc<Notify>,
         gate: Arc<Notify>,
@@ -541,6 +559,7 @@ impl Stream for ScriptedStream {
                         df.wait_complete().await;
                     }));
                 }
+                #[cfg(not(feature = "force_hash_collisions"))]
                 Some(Step::NotifyThenWait { signal, gate }) => {
                     signal.notify_one();
                     self.active_fut = Some(Box::pin(async move {
@@ -1339,6 +1358,7 @@ async fn adaptive_swap_empty_and_all_null_right_and_early_release() -> Result<()
 }
 
 /// Shared pacing state between [`PacedStream`] and [`PermitReleasingExec`].
+#[cfg(not(feature = "force_hash_collisions"))]
 struct PacingState {
     permits: Arc<Semaphore>,
     sent: Vec<AtomicUsize>,
@@ -1346,6 +1366,7 @@ struct PacingState {
     closed: Vec<AtomicBool>,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl PacingState {
     fn new(partitions: usize, max_in_flight: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -1360,6 +1381,7 @@ impl PacingState {
 /// Paced producer emitting `(target_partition, batch)` pairs one at a time gated by
 /// a semaphore of in-flight permits, keeping RepartitionExec queue backlog bounded
 /// without spilling.
+#[cfg(not(feature = "force_hash_collisions"))]
 struct PacedStream {
     schema: SchemaRef,
     batches: VecDeque<(usize, RecordBatch)>,
@@ -1379,6 +1401,7 @@ struct PacedStream {
     >,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl PacedStream {
     fn new(
         schema: SchemaRef,
@@ -1394,12 +1417,14 @@ impl PacedStream {
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl RecordBatchStream for PacedStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl Stream for PacedStream {
     type Item = Result<RecordBatch>;
 
@@ -1440,23 +1465,27 @@ impl Stream for PacedStream {
 
 /// Thin pass-through plan above `RepartitionExec` that returns one semaphore
 /// permit each time a downstream partition consumes a repartitioned batch.
+#[cfg(not(feature = "force_hash_collisions"))]
 struct PermitReleasingExec {
     child: Arc<dyn ExecutionPlan>,
     pacing: Arc<PacingState>,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl fmt::Debug for PermitReleasingExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PermitReleasingExec")
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl DisplayAs for PermitReleasingExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "PermitReleasingExec")
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl ExecutionPlan for PermitReleasingExec {
     fn name(&self) -> &'static str {
         "PermitReleasingExec"
@@ -1512,12 +1541,14 @@ impl ExecutionPlan for PermitReleasingExec {
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 struct PermitReleasingStream {
     partition: usize,
     inner: SendableRecordBatchStream,
     pacing: Arc<PacingState>,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl Drop for PermitReleasingStream {
     fn drop(&mut self) {
         self.pacing.closed[self.partition].store(true, Ordering::SeqCst);
@@ -1529,12 +1560,14 @@ impl Drop for PermitReleasingStream {
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl RecordBatchStream for PermitReleasingStream {
     fn schema(&self) -> SchemaRef {
         self.inner.schema()
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl Stream for PermitReleasingStream {
     type Item = Result<RecordBatch>;
 
@@ -1571,6 +1604,7 @@ fn make_paced_batches(
     out
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_oom_avoidance_balanced_62_partitions() -> Result<()> {
     let p = 62;
@@ -2135,6 +2169,7 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
     // Case 2: Blocking consumer calling `wait_complete().await` unblocks on
     // `SampleRight`, then right exceeds cap -> `KeepLeft(RightCrossed)` with filter
     // finalized to `lit(true)`, exact stock parity, and clean accumulator detach.
+    #[cfg(not(feature = "force_hash_collisions"))]
     {
         let p = 2;
         let dyn_filter = new_dyn_filter(&on);
@@ -2228,6 +2263,7 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_decision_wall_time_recorded_once_and_sample_poll_time_separate()
 -> Result<()> {
@@ -2327,6 +2363,7 @@ async fn adaptive_decision_wall_time_recorded_once_and_sample_poll_time_separate
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_selective_filter_preserved_when_left_small() -> Result<()> {
     let p = 2;
@@ -2411,6 +2448,7 @@ async fn adaptive_selective_filter_preserved_when_left_small() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_liveness_dropped_partition_in_sample_right() -> Result<()> {
     let p = 3;
@@ -2492,6 +2530,7 @@ async fn adaptive_liveness_dropped_partition_in_sample_right() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_liveness_dual_waker_pending_left_switches_to_right() -> Result<()> {
     let p = 2;
@@ -2777,6 +2816,7 @@ async fn adaptive_right_error_in_sample_right_replay_and_empty_inner() -> Result
     }
 
     // An empty inner build discards a right-side sampling error, matching the stock path.
+    #[cfg(not(feature = "force_hash_collisions"))]
     {
         let p1_key = key_for_partition(1, 2);
         let left_plan = vec_plan(Arc::clone(&l_schema), &on[0].0, 2, move |part, ls| {
@@ -2824,6 +2864,7 @@ async fn adaptive_right_error_in_sample_right_replay_and_empty_inner() -> Result
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_duplicate_execute_abandons_safely() -> Result<()> {
     let p = 2;
@@ -3043,18 +3084,21 @@ async fn adaptive_swapped_empty_build_skips_planned_left_error() -> Result<()> {
 
 /// Stream whose first poll returns `Poll::Pending` without waking `cx.waker()`,
 /// letting the test reach the watch-construction window inside `poll_adaptive_sample`.
+#[cfg(not(feature = "force_hash_collisions"))]
 struct PendingOnceStream {
     schema: SchemaRef,
     pending_once: bool,
     items: VecDeque<Result<RecordBatch>>,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl RecordBatchStream for PendingOnceStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl Stream for PendingOnceStream {
     type Item = Result<RecordBatch>;
 
@@ -3070,16 +3114,19 @@ impl Stream for PendingOnceStream {
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 struct FlagWaker {
     woken: AtomicBool,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl ArcWake for FlagWaker {
     fn wake_by_ref(arc_self: &Arc<Self>) {
         arc_self.woken.store(true, Ordering::SeqCst);
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test]
 async fn adaptive_forced_lost_wakeup_reloops_and_builds() -> Result<()> {
     let p = 2;
@@ -3209,6 +3256,7 @@ async fn adaptive_forced_lost_wakeup_reloops_and_builds() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adaptive_filter_releaser_paused_before_discharge_hides_sample_right_from_peer()
 -> Result<()> {
@@ -3283,6 +3331,7 @@ async fn adaptive_filter_releaser_paused_before_discharge_hides_sample_right_fro
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adaptive_dropping_peer_during_filter_release_detaches_without_overwriting()
 -> Result<()> {
@@ -3373,6 +3422,7 @@ async fn adaptive_dropping_peer_during_filter_release_detaches_without_overwriti
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adaptive_peer_parks_during_releasing_filter_without_consuming_tight_pool()
 -> Result<()> {
@@ -3494,6 +3544,7 @@ async fn adaptive_peer_parks_during_releasing_filter_without_consuming_tight_poo
 /// Stream that pauses synchronously inside `poll_next` on a designated batch
 /// index so a test can interleave another partition's phase transition while
 /// this partition's child poll is actively in-flight.
+#[cfg(not(feature = "force_hash_collisions"))]
 struct BlockingGatedPollStream {
     schema: SchemaRef,
     items: VecDeque<RecordBatch>,
@@ -3503,12 +3554,14 @@ struct BlockingGatedPollStream {
     allow: Arc<TestGate>,
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl RecordBatchStream for BlockingGatedPollStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 impl Stream for BlockingGatedPollStream {
     type Item = Result<RecordBatch>;
 
@@ -3528,6 +3581,7 @@ impl Stream for BlockingGatedPollStream {
     }
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 fn collect_i32_column(batches: &[RecordBatch], name: &str) -> Vec<i32> {
     let mut vals = Vec::new();
     for batch in batches {
@@ -3544,6 +3598,7 @@ fn collect_i32_column(batches: &[RecordBatch], name: &str) -> Vec<i32> {
     vals
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_and_replays_swap_right()
 -> Result<()> {
@@ -3703,6 +3758,7 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_a
     Ok(())
 }
 
+#[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_left_build()
 -> Result<()> {
