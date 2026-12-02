@@ -568,7 +568,6 @@ impl ParquetOpenState {
                         .page_pruning_predicate
                         .is_some()
                         && !prepared_row_groups.row_groups.is_empty()
-                        && !prepared_row_groups.has_loaded_page_index()
                     {
                         prepared_row_groups
                             .prepared
@@ -4156,7 +4155,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_page_index_load_skipped_zero_when_preloaded_and_bloom_prunes_all() {
+    async fn test_page_index_load_skipped_counted_when_preloaded_and_bloom_prunes_all() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let (schema, file, _) =
             write_bloom_and_page_index_fixture(&store, "preloaded_bloom_all.parquet")
@@ -4200,8 +4199,8 @@ mod test {
         );
         assert_eq!(
             counter_metric_value(&metrics, "page_index_load_skipped"),
-            0,
-            "page_index_load_skipped must stay 0 when page index was already preloaded"
+            1,
+            "page_index_load_skipped is incremented when all row groups are pruned"
         );
     }
 
