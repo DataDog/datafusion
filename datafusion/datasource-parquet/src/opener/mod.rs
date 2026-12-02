@@ -29,7 +29,6 @@ use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::push_decoder::{
     DecoderBuilderConfig, PushDecoderStreamState, RgPlanEntry, RowGroupPruner,
 };
-use crate::reader::COALESCE_RANGE_THRESHOLD;
 use crate::row_filter::RowFilterGenerator;
 use crate::row_group_filter::RowGroupAccessPlanFilter;
 use crate::{
@@ -491,6 +490,10 @@ struct RowGroupsPrunedParquetOpen {
     prepared: FiltersPreparedParquetOpen,
     row_groups: RowGroupAccessPlanFilter,
 }
+
+/// Byte-gap threshold for coalescing adjacent Bloom filter range requests,
+/// matching `object_store::OBJECT_STORE_COALESCE_DEFAULT`.
+const COALESCE_RANGE_THRESHOLD: u64 = 1024 * 1024;
 
 /// Maximum aggregate Bloom filter byte length fetched and held in memory per
 /// `get_byte_ranges` batch for a single column.
@@ -1387,8 +1390,22 @@ impl RowGroupsPrunedParquetOpen {
                 let batch = &direct_rgs[batch_start..batch_end];
                 batch_start = batch_end;
 
-                let ranges: Vec<std::ops::Range<u64>> =
-                    batch.iter().map(|(_, r)| r.clone()).collect();
+                let coalesced_spans = coalesce_bloom_batch(
+                    batch,
+                    COALESCE_RANGE_THRESHOLD,
+                    batch_budget as u64,
+                );
+                debug_assert!(
+                    coalesced_spans.windows(2).all(|w| {
+                        w[0].span.end < w[1].span.start
+                            && w[1].span.start - w[0].span.end > COALESCE_RANGE_THRESHOLD
+                    }),
+                    "physical Bloom filter spans passed to get_byte_ranges must be \
+                     strictly more than COALESCE_RANGE_THRESHOLD apart"
+                );
+
+                let physical_spans: Vec<std::ops::Range<u64>> =
+                    coalesced_spans.iter().map(|s| s.span.clone()).collect();
                 let mut batch_bloom_filters: Vec<(usize, BloomFilterStatistics)> =
                     Vec::with_capacity(batch.len());
 
@@ -1397,53 +1414,80 @@ impl RowGroupsPrunedParquetOpen {
                     .loaded
                     .prepared
                     .async_file_reader
-                    .get_byte_ranges(ranges)
+                    .get_byte_ranges(physical_spans)
                     .await
                 {
                     Ok(buffers) => {
-                        if buffers.len() != batch.len() {
+                        if buffers.len() != coalesced_spans.len() {
                             debug!(
                                 "Ignoring bloom filter batch with unexpected buffer count: \
                                  expected {}, got {}",
-                                batch.len(),
+                                coalesced_spans.len(),
                                 buffers.len()
                             );
                             metrics.predicate_evaluation_errors.add(1);
                         } else {
-                            for ((rg_idx, range), buf) in batch.iter().zip(buffers) {
-                                let expected_len = range.end - range.start;
-                                if buf.len() as u64 != expected_len {
-                                    debug!(
-                                        "Ignoring truncated bloom filter buffer for row group \
-                                         {rg_idx}, column {}: expected {expected_len} bytes, got {}",
-                                        candidate.column_name,
-                                        buf.len()
+                            for (coalesced, buf) in coalesced_spans.iter().zip(buffers) {
+                                for (rg_idx, range) in &coalesced.entries {
+                                    let local_start = usize::try_from(
+                                        range.start - coalesced.span.start,
                                     );
-                                    metrics.predicate_evaluation_errors.add(1);
-                                    continue;
-                                }
-                                match Sbbf::from_bytes(buf.as_ref()) {
-                                    Ok(sbbf) if sbbf.num_blocks() > 0 => {
-                                        batch_bloom_filters.push((
-                                            *rg_idx,
-                                            single_column_bloom_stats(&candidate, sbbf),
-                                        ));
-                                    }
-                                    Ok(_) => {
+                                    let local_end =
+                                        usize::try_from(range.end - coalesced.span.start);
+                                    let (Ok(local_start), Ok(local_end)) =
+                                        (local_start, local_end)
+                                    else {
                                         debug!(
-                                            "Ignoring empty bloom filter (0 blocks) for row group \
+                                            "Ignoring bloom filter range {range:?} with offset \
+                                             overflow within coalesced span {:?} for row group \
                                              {rg_idx}, column {}",
-                                            candidate.column_name
+                                            coalesced.span, candidate.column_name
                                         );
                                         metrics.predicate_evaluation_errors.add(1);
-                                    }
-                                    Err(e) => {
+                                        continue;
+                                    };
+                                    if local_start > buf.len()
+                                        || local_end > buf.len()
+                                        || local_start > local_end
+                                    {
                                         debug!(
-                                            "Ignoring error decoding bloom filter for row group \
-                                             {rg_idx}, column {}: {e}",
-                                            candidate.column_name
+                                            "Ignoring truncated bloom filter buffer for row group \
+                                             {rg_idx}, column {}: needed slice \
+                                             {local_start}..{local_end} within span {:?}, \
+                                             got {} bytes",
+                                            candidate.column_name,
+                                            coalesced.span,
+                                            buf.len()
                                         );
                                         metrics.predicate_evaluation_errors.add(1);
+                                        continue;
+                                    }
+                                    let slice = buf.slice(local_start..local_end);
+                                    match Sbbf::from_bytes(slice.as_ref()) {
+                                        Ok(sbbf) if sbbf.num_blocks() > 0 => {
+                                            batch_bloom_filters.push((
+                                                *rg_idx,
+                                                single_column_bloom_stats(
+                                                    &candidate, sbbf,
+                                                ),
+                                            ));
+                                        }
+                                        Ok(_) => {
+                                            debug!(
+                                                "Ignoring empty bloom filter (0 blocks) for row \
+                                                 group {rg_idx}, column {}",
+                                                candidate.column_name
+                                            );
+                                            metrics.predicate_evaluation_errors.add(1);
+                                        }
+                                        Err(e) => {
+                                            debug!(
+                                                "Ignoring error decoding bloom filter for row \
+                                                 group {rg_idx}, column {}: {e}",
+                                                candidate.column_name
+                                            );
+                                            metrics.predicate_evaluation_errors.add(1);
+                                        }
                                     }
                                 }
                             }
@@ -1547,14 +1591,72 @@ fn single_column_bloom_stats(
     stats
 }
 
+/// A physical byte span passed to `get_byte_ranges`, together with the
+/// constituent `(row_group_idx, bloom_filter_range)` entries to slice from it.
+struct CoalescedBloomSpan {
+    span: std::ops::Range<u64>,
+    entries: Vec<(usize, std::ops::Range<u64>)>,
+}
+
+/// Merges a sorted Bloom filter batch into disjoint physical byte spans.
+///
+/// Adjacent ranges separated by at most `coalesce` bytes are merged whenever
+/// the resulting span stays within `max_span_bytes`. An oversized single range
+/// (`len > max_span_bytes`) is kept solo as its own span.
+///
+/// When called on a batch produced by [`next_bloom_batch_end`] with
+/// `max_span_bytes = batch_budget as u64`, every consecutive pair of returned
+/// spans is strictly more than `coalesce` bytes apart (or there is only a
+/// single span), so `object_store::util::coalesce_ranges` never re-merges two
+/// spans across a short-read boundary.
+fn coalesce_bloom_batch(
+    batch: &[(usize, std::ops::Range<u64>)],
+    coalesce: u64,
+    max_span_bytes: u64,
+) -> Vec<CoalescedBloomSpan> {
+    if batch.is_empty() {
+        return Vec::new();
+    }
+
+    let mut coalesced = Vec::with_capacity(batch.len());
+    let mut cur_span = batch[0].1.clone();
+    let mut cur_entries = vec![batch[0].clone()];
+
+    for entry in &batch[1..] {
+        let range = &entry.1;
+        if range.start >= cur_span.start && range.end <= cur_span.end {
+            cur_entries.push(entry.clone());
+        } else if range.start <= cur_span.end.saturating_add(coalesce)
+            && range.end.saturating_sub(cur_span.start) <= max_span_bytes
+        {
+            cur_span.end = cur_span.end.max(range.end);
+            cur_entries.push(entry.clone());
+        } else {
+            coalesced.push(CoalescedBloomSpan {
+                span: cur_span,
+                entries: cur_entries,
+            });
+            cur_span = range.clone();
+            cur_entries = vec![entry.clone()];
+        }
+    }
+
+    coalesced.push(CoalescedBloomSpan {
+        span: cur_span,
+        entries: cur_entries,
+    });
+
+    coalesced
+}
+
 /// Computes the exclusive end index of the next Bloom filter batch starting at
 /// `start` whose estimated coalesced fetch size stays within `batch_budget`.
 ///
 /// Accounts for gaps up to [`COALESCE_RANGE_THRESHOLD`] between consecutive
-/// ranges that [`ParquetFileReader::get_byte_ranges`](crate::ParquetFileReader)
-/// may coalesce into a single backing-store read, so many small closely spaced
-/// ranges cannot exceed `batch_budget` in aggregate fetched bytes. Always
-/// advances by at least one entry when a single range exceeds `batch_budget`.
+/// ranges that [`coalesce_bloom_batch`] merges into a single physical span, so
+/// many small closely spaced ranges cannot exceed `batch_budget` in aggregate
+/// fetched bytes. Always advances by at least one entry when a single range
+/// exceeds `batch_budget`.
 fn next_bloom_batch_end(
     direct_rgs: &[(usize, std::ops::Range<u64>)],
     start: usize,
@@ -4934,13 +5036,14 @@ mod test {
             run_bloom_scan(&store, &schema, file, footer_only_metadata, &expr).await;
 
         assert_eq!(rows, 0);
+        let col_a_coalesced = col_a_spans[0].start..col_a_spans[1].end;
         assert_eq!(
-            io.count_overlapping(&col_a_spans),
-            2,
-            "col_a bloom filters should be fetched for both surviving RGs"
+            io.requests.lock().unwrap().as_slice(),
+            &[vec![col_a_coalesced]],
+            "only col_a's single coalesced Bloom batch should be fetched before short-circuiting col_b"
         );
         assert_eq!(
-            io.count_overlapping(&col_b_spans),
+            io.count_overlapping(std::slice::from_ref(&col_b_spans[1])),
             0,
             "col_b bloom filters must never be fetched once col_a prunes all RGs"
         );
@@ -4983,16 +5086,21 @@ mod test {
             1,
             "col_a bloom filters for all surviving RGs must be fetched in one get_byte_ranges batch"
         );
-        assert_eq!(col_a_batches[0], col_a_spans);
         assert_eq!(
-            io.count_overlapping(&[col_b_rg0_span]),
-            0,
-            "col_b bloom filter for pruned RG 0 must not be fetched"
+            col_a_batches[0],
+            vec![col_a_spans[0].start..col_a_spans[1].end]
+        );
+        let col_b_batches =
+            io.requests_overlapping(std::slice::from_ref(&col_b_rg1_span));
+        assert_eq!(
+            col_b_batches.len(),
+            1,
+            "col_b bloom filter for surviving RG 1 must be fetched in one batch"
         );
         assert_eq!(
-            io.count_overlapping(std::slice::from_ref(&col_b_rg1_span)),
-            1,
-            "col_b bloom filter for surviving RG 1 must be fetched"
+            col_b_batches[0],
+            vec![col_b_rg1_span.clone()],
+            "col_b batch must fetch only surviving RG 1, not pruned RG 0 ({col_b_rg0_span:?})"
         );
         assert_eq!(io.create_reader_calls(), 1);
         assert_eq!(
@@ -5109,9 +5217,14 @@ mod test {
         )
         .await;
         assert_eq!(rows_tie, 0);
-        assert_eq!(io_tie.count_overlapping(&small_spans), 2);
+        let small_coalesced = small_spans[0].start..small_spans[1].end;
         assert_eq!(
-            io_tie.count_overlapping(&big_spans),
+            io_tie.requests.lock().unwrap().as_slice(),
+            &[vec![small_coalesced]],
+            "col_small should run first in one coalesced batch and short-circuit before col_big"
+        );
+        assert_eq!(
+            io_tie.count_overlapping(std::slice::from_ref(&big_spans[0])),
             0,
             "col_small should short-circuit before fetching the larger col_big bloom"
         );
@@ -5124,9 +5237,14 @@ mod test {
         let (rows_lit, io_lit, _) =
             run_bloom_scan(&store, &schema, file, footer_only_metadata, &expr_lit).await;
         assert_eq!(rows_lit, 0);
-        assert_eq!(io_lit.count_overlapping(&big_spans), 2);
+        let big_coalesced = big_spans[0].start..big_spans[1].end;
         assert_eq!(
-            io_lit.count_overlapping(&small_spans),
+            io_lit.requests.lock().unwrap().as_slice(),
+            &[vec![big_coalesced]],
+            "column with fewer distinct literals must run first in one coalesced batch and short-circuit"
+        );
+        assert_eq!(
+            io_lit.count_overlapping(std::slice::from_ref(&small_spans[1])),
             0,
             "column with fewer distinct literals must run first and short-circuit"
         );
@@ -5189,15 +5307,14 @@ mod test {
         let (rows_dnf, io_dnf, metrics_dnf) =
             run_bloom_scan(&store, &schema, file, footer_only_metadata, &dnf_or).await;
         assert_eq!(rows_dnf, 1);
-        assert_eq!(
-            io_dnf.count_overlapping(&[col_b_rg0]),
-            0,
-            "col_b bloom must not be fetched for RG 0 pruned by col_a"
-        );
-        let col_b_batches =
-            io_dnf.requests_overlapping(&[col_b_rg1.clone(), col_b_rg2.clone()]);
+        assert!(col_b_rg0.end <= col_b_rg1.start);
+        let col_b_batches = io_dnf.requests_overlapping(std::slice::from_ref(&col_b_rg2));
         assert_eq!(col_b_batches.len(), 1);
-        assert_eq!(col_b_batches[0], vec![col_b_rg1, col_b_rg2]);
+        assert_eq!(
+            col_b_batches[0],
+            vec![col_b_rg1.start..col_b_rg2.end],
+            "col_b batch must cover only surviving RG 1 and RG 2, excluding pruned RG 0 ({col_b_rg0:?})"
+        );
         assert_eq!(io_dnf.create_reader_calls(), 1);
         assert_eq!(
             pruning_metric_values(&metrics_dnf, "row_groups_pruned_bloom_filter"),
@@ -5236,8 +5353,9 @@ mod test {
             "all surviving RGs for one column must be fetched in one get_byte_ranges call"
         );
         assert_eq!(
-            bloom_batches[0], col_a_spans,
-            "ranges passed to get_byte_ranges must be exact per-RG Bloom spans"
+            bloom_batches[0],
+            vec![col_a_spans[0].start..col_a_spans[2].end],
+            "closely spaced per-RG Bloom spans must be coalesced into a single physical span"
         );
         assert_eq!(
             pruning_metric_values(&metrics, "row_groups_pruned_bloom_filter"),
@@ -5275,7 +5393,7 @@ mod test {
             (
                 first_two_coalesced_bytes,
                 vec![
-                    vec![col_a_spans[0].clone(), col_a_spans[1].clone()],
+                    vec![col_a_spans[0].start..col_a_spans[1].end],
                     vec![col_a_spans[2].clone()],
                 ],
             ),
@@ -5559,9 +5677,10 @@ mod test {
 
         // Truncate the object strictly between RG 0's and RG 1's Bloom filters
         // (after all row-group data pages because BloomFilterPosition::End was
-        // used). Under object_store 0.13.2's default coalescer this panics in
-        // Bytes::slice(start..end); ParquetFileReader's bounds-checked coalescer
-        // must return EOF so Bloom pruning fails open cleanly.
+        // used). Because Bloom reads pre-coalesce nearby ranges into a single
+        // physical span before calling `get_byte_ranges`, `object_store`'s
+        // default coalescer never merges across the short-read boundary, and
+        // our bounds-checked slicing fails open cleanly without panicking.
         let path = Path::from(filename);
         let full_bytes = inner.get(&path).await.unwrap().bytes().await.unwrap();
         let truncated = full_bytes.slice(..(span0.end as usize));
@@ -5784,8 +5903,25 @@ mod test {
             "20 Bloom filters spaced 950 KiB apart must split across multiple batches, got {}",
             bloom_batches.len()
         );
-        let total_requested_rgs: usize = bloom_batches.iter().map(Vec::len).sum();
-        assert_eq!(total_requested_rgs, num_rgs);
+        let requested_physical_spans: Vec<&std::ops::Range<u64>> =
+            bloom_batches.iter().flatten().collect();
+        for orig in &relocated_spans {
+            assert!(
+                requested_physical_spans
+                    .iter()
+                    .any(|span| span.start <= orig.start && orig.end <= span.end),
+                "relocated Bloom span {orig:?} must be covered by a physical batch span"
+            );
+        }
+        for batch in &bloom_batches {
+            for pair in batch.windows(2) {
+                assert!(
+                    pair[1].start > pair[0].end
+                        && pair[1].start - pair[0].end > COALESCE_RANGE_THRESHOLD,
+                    "consecutive physical spans within a batch must be strictly > 1 MiB apart: {pair:?}"
+                );
+            }
+        }
 
         // Verify EVERY backing-store get_range span AND each Bloom batch's
         // aggregate fetched bytes stay within MAX_BLOOM_FILTER_BATCH_BYTES (8 MiB).
@@ -5819,6 +5955,118 @@ mod test {
                 "Bloom batch {req_id} aggregate fetched bytes ({aggregate_bytes}) exceeded budget ({budget} bytes)"
             );
         }
+    }
+
+    #[test]
+    fn test_coalesce_bloom_batch_bounds_and_spacing() {
+        let mib = COALESCE_RANGE_THRESHOLD;
+        // Nearby ranges (<= 1 MiB apart) merge; ranges > 1 MiB apart stay
+        // separate so every consecutive span pair is strictly > 1 MiB apart.
+        let batch = vec![
+            (0, 100..200),
+            (1, 150..180), // contained inside 100..200
+            (2, 200 + mib..200 + mib + 50),
+            (3, 200 + 2 * mib + 51..200 + 2 * mib + 100),
+        ];
+        let coalesced =
+            coalesce_bloom_batch(&batch, mib, MAX_BLOOM_FILTER_BATCH_BYTES as u64);
+        assert_eq!(coalesced.len(), 2);
+        assert_eq!(coalesced[0].span, 100..200 + mib + 50);
+        assert_eq!(coalesced[0].entries.len(), 3);
+        assert_eq!(coalesced[1].span, 200 + 2 * mib + 51..200 + 2 * mib + 100);
+        assert_eq!(coalesced[1].entries.len(), 1);
+        assert!(coalesced[1].span.start - coalesced[0].span.end > mib);
+
+        // An oversized singleton (> max_span_bytes) stays solo without panic.
+        let oversized = vec![(0, 0..(MAX_BLOOM_FILTER_BATCH_BYTES as u64) + 128)];
+        let solo =
+            coalesce_bloom_batch(&oversized, mib, MAX_BLOOM_FILTER_BATCH_BYTES as u64);
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].span, oversized[0].1);
+        assert_eq!(solo[0].entries, oversized);
+    }
+
+    #[tokio::test]
+    async fn test_bloom_filter_distant_spans_fetched_concurrently_in_one_batch() {
+        // 3 row groups with Bloom filters spaced 1.5 MiB apart (> 1 MiB
+        // coalesce threshold) must run concurrently in ONE `get_byte_ranges`
+        // call with 3 disjoint physical spans strictly > 1 MiB apart.
+        let num_rgs: usize = 3;
+        let step: u64 = COALESCE_RANGE_THRESHOLD + 512 * 1024;
+        let batches: Vec<RecordBatch> = (0..num_rgs)
+            .map(|rg_idx| {
+                let extra = (rg_idx == num_rgs - 1).then_some("only_in_rg2");
+                make_two_col_bloom_batch(extra, None)
+            })
+            .collect();
+
+        let inner = Arc::new(InMemory::new());
+        let base_store: Arc<dyn ObjectStore> = Arc::clone(&inner) as Arc<dyn ObjectStore>;
+        let filename = "distant_blooms.parquet";
+        let (schema, _orig_file, footer_only_metadata) =
+            write_bloom_fixture(&base_store, filename, batches).await;
+
+        let path = Path::from(filename);
+        let orig_bytes = inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let orig_spans = column_bloom_filter_spans(&footer_only_metadata, 0);
+        assert_eq!(orig_spans.len(), num_rgs);
+
+        let bloom_base = (orig_bytes.len() as u64) + 64;
+        let last_len = orig_spans[num_rgs - 1].end - orig_spans[num_rgs - 1].start;
+        let expanded_len =
+            (bloom_base + ((num_rgs - 1) as u64) * step + last_len) as usize;
+        let mut expanded = vec![0u8; expanded_len];
+        expanded[..orig_bytes.len()].copy_from_slice(&orig_bytes);
+
+        let mut relocated_spans = Vec::with_capacity(num_rgs);
+        for (rg_idx, orig_span) in orig_spans.iter().enumerate() {
+            let len = orig_span.end - orig_span.start;
+            let new_start = bloom_base + (rg_idx as u64) * step;
+            let new_end = new_start + len;
+            expanded[(new_start as usize)..(new_end as usize)].copy_from_slice(
+                &orig_bytes[(orig_span.start as usize)..(orig_span.end as usize)],
+            );
+            relocated_spans.push(new_start..new_end);
+        }
+        inner
+            .put(&path, bytes::Bytes::from(expanded).into())
+            .await
+            .unwrap();
+
+        let relocated_metadata =
+            rewrite_column_meta(&footer_only_metadata, |rg_idx, col_idx, cb| {
+                if col_idx == 0 {
+                    cb.set_bloom_filter_offset(Some(
+                        i64::try_from(relocated_spans[rg_idx].start).unwrap(),
+                    ))
+                } else {
+                    cb
+                }
+            });
+
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(DefaultGetRangesStore(Arc::clone(&inner)));
+        let file = PartitionedFile::new(filename.to_string(), expanded_len as u64);
+        let expr = col("col_a").eq(lit("only_in_rg2"));
+        let (rows, io, metrics) =
+            run_bloom_scan(&store, &schema, file, relocated_metadata, &expr).await;
+
+        assert_eq!(rows, 1);
+        assert_eq!(io.create_reader_calls(), 1);
+        assert_eq!(
+            pruning_metric_values(&metrics, "row_groups_pruned_bloom_filter"),
+            (2, 1)
+        );
+        let bloom_batches = io.requests_overlapping(&relocated_spans);
+        assert_eq!(
+            bloom_batches.len(),
+            1,
+            "all 3 distant (> 1 MiB apart) Bloom spans must run concurrently in one get_byte_ranges batch"
+        );
+        assert_eq!(
+            bloom_batches[0], relocated_spans,
+            "distant physical spans must remain disjoint without gap merging"
+        );
     }
 
     async fn fully_matched_split_test_file(
