@@ -255,7 +255,7 @@ impl AdaptiveBuildCoordinator {
         *self.before_filter_release_hook.lock() = hook;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "force_hash_collisions")))]
     pub(super) fn set_before_watch_build_hook(
         &self,
         hook: Option<Box<dyn FnOnce() + Send>>,
@@ -271,7 +271,7 @@ impl AdaptiveBuildCoordinator {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "force_hash_collisions")))]
     pub(super) fn accumulator_completed_partitions_for_test(&self) -> usize {
         let acc = self
             .accumulator
