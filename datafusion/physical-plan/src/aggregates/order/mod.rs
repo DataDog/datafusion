@@ -72,6 +72,9 @@ pub enum GroupClustering {
     Full(GroupClusteringFull),
 }
 
+/// Backwards-compatible alias for [`GroupClustering`] kept for DataFusion 55 callers.
+pub type GroupOrdering = GroupClustering;
+
 impl GroupClustering {
     /// Create a tracker for the input's group-clustering guarantee.
     pub fn try_new(mode: &GroupClusteringMode) -> Result<Self> {
