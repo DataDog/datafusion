@@ -1156,7 +1156,12 @@ fn try_push_into_inputs(
 
     // Unnest may output a column with the same name but different value/type
     // than its input column. Name-based routing cannot distinguish those.
-    if matches!(node, LogicalPlan::Unnest(_)) {
+    //
+    // User-defined Extension nodes are opaque relational boundaries whose
+    // schema and semantic contracts cannot safely absorb synthetic extracted
+    // columns without explicit opt-in (matching PushDownLimit, PushDownFilter,
+    // and OptimizeProjections).
+    if matches!(node, LogicalPlan::Unnest(_) | LogicalPlan::Extension(_)) {
         return Ok(None);
     }
 
@@ -3058,7 +3063,7 @@ mod tests {
     /// column but a different value/type (the unnested element), so name-based
     /// routing cannot tell the two apart. `try_push_into_inputs` therefore
     /// treats `Unnest` as a barrier and bails instead of pushing through it
-    /// (see the `matches!(node, LogicalPlan::Unnest(_))` guard there).
+    /// (see the `Unnest`/`Extension` guard in `try_push_into_inputs`).
     #[test]
     fn test_no_push_through_unnest() -> Result<()> {
         use arrow::datatypes::{DataType, Field, Schema};
@@ -3164,6 +3169,255 @@ mod tests {
               Filter: __datafusion_extracted_1 IS NOT NULL
                 Projection: leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_1, test.id, test.user, leaf_udf(test.user, Utf8("status")) AS __datafusion_extracted_2
                   TableScan: test projection=[id, user]
+        "#);
+
+        Ok(())
+    }
+
+    use datafusion_expr::logical_plan::{Extension, UserDefinedLogicalNodeCore};
+
+    /// Minimal pass-through `UserDefinedLogicalNodeCore` whose `schema()`
+    /// delegates directly to its child. Used to verify that leaf expression
+    /// pushdown treats `LogicalPlan::Extension` as an opaque boundary.
+    #[derive(PartialEq, Eq, PartialOrd, Hash)]
+    struct PassThroughExtension {
+        input: LogicalPlan,
+    }
+
+    impl PassThroughExtension {
+        fn wrap(input: LogicalPlan) -> LogicalPlan {
+            LogicalPlan::Extension(Extension {
+                node: Arc::new(Self { input }),
+            })
+        }
+    }
+
+    impl std::fmt::Debug for PassThroughExtension {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.fmt_for_explain(f)
+        }
+    }
+
+    impl UserDefinedLogicalNodeCore for PassThroughExtension {
+        fn name(&self) -> &str {
+            "PassThroughExtension"
+        }
+
+        fn inputs(&self) -> Vec<&LogicalPlan> {
+            vec![&self.input]
+        }
+
+        fn schema(&self) -> &datafusion_common::DFSchemaRef {
+            self.input.schema()
+        }
+
+        fn expressions(&self) -> Vec<Expr> {
+            vec![]
+        }
+
+        fn fmt_for_explain(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PassThroughExtension")
+        }
+
+        fn with_exprs_and_inputs(
+            &self,
+            exprs: Vec<Expr>,
+            mut inputs: Vec<LogicalPlan>,
+        ) -> Result<Self> {
+            assert_eq!(inputs.len(), 1);
+            assert!(exprs.is_empty());
+            Ok(Self {
+                input: inputs.swap_remove(0),
+            })
+        }
+
+        fn necessary_children_exprs(
+            &self,
+            output_columns: &[usize],
+        ) -> Option<Vec<Vec<usize>>> {
+            Some(vec![output_columns.to_vec()])
+        }
+    }
+
+    fn run_extract_and_push_down(plan: LogicalPlan) -> Result<LogicalPlan> {
+        let ctx = OptimizerContext::new().with_max_passes(1);
+        let optimizer = Optimizer::with_rules(vec![
+            Arc::new(ExtractLeafExpressions::new()),
+            Arc::new(PushDownLeafProjections::new()),
+        ]);
+        optimizer.optimize(plan, &ctx, |_, _| {})
+    }
+
+    fn test_table_scan_with_map(name: &str) -> Result<LogicalPlan> {
+        use arrow::datatypes::{DataType, Field, Fields, Schema};
+
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", DataType::UInt32, true),
+            ])),
+            false,
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("m", DataType::Map(Arc::new(entries), false), true),
+            Field::new("unused", DataType::UInt32, true),
+        ]);
+        datafusion_expr::logical_plan::table_scan(Some(name), &schema, None)?.build()
+    }
+
+    /// Asserts that every `LogicalPlan::Extension` in `plan` has no synthetic
+    /// `__datafusion_extracted_*` columns in any of its children's schemas.
+    fn assert_extension_children_have_no_extracted_cols(
+        plan: &LogicalPlan,
+    ) -> Result<()> {
+        let mut extension_count = 0usize;
+        plan.apply(|node| {
+            if let LogicalPlan::Extension(ext) = node {
+                extension_count += 1;
+                for child in ext.node.inputs() {
+                    for field in child.schema().fields() {
+                        assert!(
+                            !field.name().starts_with(EXTRACTED_EXPR_PREFIX),
+                            "Extension child schema unexpectedly contains synthetic extracted column `{}`:\n{plan}",
+                            field.name()
+                        );
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(
+            extension_count > 0,
+            "Expected at least one Extension node in plan:\n{plan}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_push_through_extension_aggregate() -> Result<()> {
+        use datafusion_expr::test::function_stub::sum;
+
+        let scan = test_table_scan_with_map("t")?;
+        let ext = PassThroughExtension::wrap(scan);
+        let plan = LogicalPlanBuilder::from(ext)
+            .aggregate(Vec::<Expr>::new(), vec![sum(leaf_udf(col("m"), "k"))])?
+            .build()?;
+
+        let optimized = run_extract_and_push_down(plan)?;
+
+        assert_extension_children_have_no_extracted_cols(&optimized)?;
+
+        insta::assert_snapshot!(format!("{optimized}"), @r#"
+        Projection: sum(__datafusion_extracted_1) AS sum(leaf_udf(t.m,Utf8("k")))
+          Aggregate: groupBy=[[]], aggr=[[sum(__datafusion_extracted_1)]]
+            Projection: leaf_udf(t.m, Utf8("k")) AS __datafusion_extracted_1, t.id, t.m, t.unused
+              PassThroughExtension
+                TableScan: t
+        "#);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_push_through_extension_projection_and_filter() -> Result<()> {
+        // Projection above Extension
+        let scan = test_table_scan_with_map("t")?;
+        let proj_plan = LogicalPlanBuilder::from(PassThroughExtension::wrap(scan))
+            .project(vec![leaf_udf(col("m"), "k")])?
+            .build()?;
+
+        let optimized_proj = run_extract_and_push_down(proj_plan)?;
+
+        assert_extension_children_have_no_extracted_cols(&optimized_proj)?;
+
+        insta::assert_snapshot!(format!("{optimized_proj}"), @r#"
+        Projection: __datafusion_extracted_1 AS leaf_udf(t.m,Utf8("k"))
+          Projection: leaf_udf(t.m, Utf8("k")) AS __datafusion_extracted_1, t.id, t.m, t.unused
+            PassThroughExtension
+              TableScan: t
+        "#);
+
+        // Filter above Extension
+        let scan = test_table_scan_with_map("t")?;
+        let filter_plan = LogicalPlanBuilder::from(PassThroughExtension::wrap(scan))
+            .filter(leaf_udf(col("m"), "k").gt(lit(0u32)))?
+            .build()?;
+
+        let optimized_filter = run_extract_and_push_down(filter_plan)?;
+
+        assert_extension_children_have_no_extracted_cols(&optimized_filter)?;
+
+        insta::assert_snapshot!(format!("{optimized_filter}"), @r#"
+        Projection: t.id, t.m, t.unused
+          Filter: __datafusion_extracted_1 > UInt32(0)
+            Projection: leaf_udf(t.m, Utf8("k")) AS __datafusion_extracted_1, t.id, t.m, t.unused
+              PassThroughExtension
+                TableScan: t
+        "#);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_push_through_extension_join_asymmetric() -> Result<()> {
+        use datafusion_expr::JoinType;
+
+        let t1 = PassThroughExtension::wrap(test_table_scan_with_map("t1")?);
+        let t2 = test_table_scan_with_map("t2")?;
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(t2, JoinType::Inner, (vec!["t1.id"], vec!["t2.id"]), None)?
+            .project(vec![
+                col("t1.id"),
+                leaf_udf(col("t1.m"), "k"),
+                leaf_udf(col("t2.m"), "k"),
+            ])?
+            .build()?;
+
+        let optimized = run_extract_and_push_down(plan)?;
+
+        assert_extension_children_have_no_extracted_cols(&optimized)?;
+
+        insta::assert_snapshot!(format!("{optimized}"), @r#"
+        Projection: t1.id, __datafusion_extracted_1 AS leaf_udf(t1.m,Utf8("k")), __datafusion_extracted_2 AS leaf_udf(t2.m,Utf8("k"))
+          Inner Join: t1.id = t2.id
+            Projection: leaf_udf(t1.m, Utf8("k")) AS __datafusion_extracted_1, t1.id, t1.m, t1.unused
+              PassThroughExtension
+                TableScan: t1
+            Projection: leaf_udf(t2.m, Utf8("k")) AS __datafusion_extracted_2, t2.id, t2.m, t2.unused
+              TableScan: t2
+        "#);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_extension_full_optimizer_prunes_unused_columns() -> Result<()> {
+        use datafusion_expr::test::function_stub::sum;
+
+        let scan = test_table_scan_with_map("t")?;
+        let ext = PassThroughExtension::wrap(scan);
+        let plan = LogicalPlanBuilder::from(ext)
+            .filter(leaf_udf(col("m"), "k").gt(lit(0u32)))?
+            .aggregate(vec![col("id")], vec![sum(leaf_udf(col("m"), "k"))])?
+            .build()?;
+
+        let ctx = OptimizerContext::new();
+        let optimizer = Optimizer::new();
+        let optimized = optimizer.optimize(plan, &ctx, |_, _| {})?;
+
+        assert_extension_children_have_no_extracted_cols(&optimized)?;
+
+        insta::assert_snapshot!(format!("{optimized}"), @r#"
+        Projection: t.id, sum(__datafusion_extracted_1) AS sum(leaf_udf(t.m,Utf8("k")))
+          Aggregate: groupBy=[[t.id]], aggr=[[sum(__datafusion_extracted_1)]]
+            Projection: t.id, __datafusion_extracted_1
+              Filter: __datafusion_extracted_2 > UInt32(0)
+                Projection: leaf_udf(t.m, Utf8("k")) AS __datafusion_extracted_2, t.id, leaf_udf(t.m, Utf8("k")) AS __datafusion_extracted_1
+                  PassThroughExtension
+                    TableScan: t projection=[id, m]
         "#);
 
         Ok(())
