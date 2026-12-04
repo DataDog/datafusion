@@ -1130,6 +1130,22 @@ config_namespace! {
         ///
         /// Disabled by default, set to a number greater than 0 for enabling it.
         pub hash_join_buffering_capacity: usize, default = 0
+
+        /// Join-wide byte threshold for runtime adaptive build-side selection in
+        /// partitioned hash joins.
+        ///
+        /// When greater than 0, eligible partitioned hash joins sample the planned
+        /// build side up to this threshold before building the hash table. If the
+        /// planned build side exceeds the threshold, the join releases its dynamic
+        /// filter to `true`, samples the planned probe side, and swaps build and probe
+        /// roles in-stream when the planned probe side completes within the threshold.
+        ///
+        /// Non-dynamic-filter cross-input dependencies between the left and right
+        /// inputs are not supported when adaptive mode is enabled (inputs must be
+        /// independent relational streams).
+        ///
+        /// Disabled by default (0).
+        pub hash_join_adaptive_build_side_threshold_bytes: usize, default = 0
     }
 }
 
@@ -3931,6 +3947,7 @@ impl Display for OutputFormat {
 mod tests {
     #[cfg(feature = "parquet")]
     use crate::assert_contains;
+    #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
     use crate::config::{
         ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ExtensionOptions,

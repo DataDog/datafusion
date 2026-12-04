@@ -28,7 +28,10 @@ use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::Map;
 use crate::joins::MapOffset;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::exec::JoinLeftData;
+use crate::joins::hash_join::adaptive::{
+    AdaptiveState, Decision, Phase, Reason, ReplayStream,
+};
+use crate::joins::hash_join::exec::{JoinLeftData, collect_left_input};
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
@@ -52,7 +55,8 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, internal_datafusion_err, internal_err,
+    DataFusionError, JoinSide, JoinType, NullEquality, Result, internal_datafusion_err,
+    internal_err,
 };
 use datafusion_physical_expr::PhysicalExprRef;
 
@@ -62,6 +66,8 @@ use futures::{Stream, StreamExt, ready};
 
 /// Represents build-side of hash join.
 pub(super) enum BuildSide {
+    /// Build side deferred until adaptive sampling decides which input to build
+    Deferred,
     /// Indicates that build-side not collected yet
     Initial(BuildSideInitialState),
     /// Indicates that build-side data has been collected
@@ -125,6 +131,8 @@ impl BuildSide {
 /// ```
 #[derive(Debug, Clone)]
 pub(super) enum HashJoinStreamState {
+    /// Sampling inputs to choose the build side adaptively before building
+    AdaptiveSample,
     /// Initial state for HashJoinStream indicating that build-side data not collected yet
     WaitBuildSide,
     /// Waiting for bounds to be reported by all partitions
@@ -193,7 +201,7 @@ enum BuildReportState {
 }
 
 /// Owns the stream-side lifecycle for one partition's build-data report.
-struct BuildReportHandle {
+pub(super) struct BuildReportHandle {
     partition: usize,
     mode: PartitionMode,
     build_accumulator: Option<Arc<SharedBuildAccumulator>>,
@@ -202,7 +210,7 @@ struct BuildReportHandle {
 }
 
 impl BuildReportHandle {
-    fn new(
+    pub(super) fn new(
         partition: usize,
         mode: PartitionMode,
         build_accumulator: Option<Arc<SharedBuildAccumulator>>,
@@ -247,7 +255,7 @@ impl BuildReportHandle {
         Poll::Ready(Ok(()))
     }
 
-    fn cancel_pending(&mut self) {
+    pub(super) fn cancel_pending(&mut self) {
         if matches!(
             self.state,
             BuildReportState::Delivered
@@ -269,6 +277,16 @@ impl BuildReportHandle {
 
     fn finalize(&mut self) {
         self.state = BuildReportState::Finalized;
+    }
+
+    /// Detaches the accumulator without canceling this partition's slot.
+    ///
+    /// Used once adaptive sampling has released the dynamic filter on entering
+    /// `SampleRight`, because the partition that triggered the release owns
+    /// discharging and finalizing all accumulator slots.
+    pub(super) fn detach_without_cancel(&mut self) {
+        self.finalize();
+        self.build_accumulator = None;
     }
 
     #[cfg(test)]
@@ -336,11 +354,23 @@ pub(super) struct HashJoinStream {
     output_buffer: LimitedBatchCoalescer,
     /// Whether this is a null-aware anti join
     null_aware: bool,
+    /// Stream-local state for adaptive build-side sampling (present only while in `AdaptiveSample`)
+    adaptive: Option<Box<AdaptiveState>>,
 }
 
 impl RecordBatchStream for HashJoinStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
+    }
+}
+
+impl Drop for HashJoinStream {
+    fn drop(&mut self) {
+        if self.abandon_adaptive() {
+            // The partition that entered ReleasingFilter/SampleRight owns
+            // discharging and finalizing all accumulator slots; detach without competing.
+            self.build_report.detach_without_cancel();
+        }
     }
 }
 
@@ -465,6 +495,10 @@ fn count_distinct_sorted_indices(indices: &UInt32Array) -> usize {
     count
 }
 
+/// Maximum consecutive ready batches processed in `poll_adaptive_sample` before
+/// yielding cooperatively back to the executor.
+const MAX_ADAPTIVE_READY_BATCHES_PER_POLL: usize = 32;
+
 impl HashJoinStream {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -483,10 +517,11 @@ impl HashJoinStream {
         batch_size: usize,
         hashes_buffer: Vec<u64>,
         right_side_ordered: bool,
-        build_accumulator: Option<Arc<SharedBuildAccumulator>>,
+        build_report: BuildReportHandle,
         mode: PartitionMode,
         null_aware: bool,
         fetch: Option<usize>,
+        adaptive: Option<Box<AdaptiveState>>,
     ) -> Self {
         // Create output buffer with coalescing and optional fetch limit.
         let output_buffer =
@@ -510,11 +545,285 @@ impl HashJoinStream {
             probe_indices_buffer: Vec::with_capacity(batch_size),
             build_indices_buffer: Vec::with_capacity(batch_size),
             right_side_ordered,
-            build_report: BuildReportHandle::new(partition, mode, build_accumulator),
+            build_report,
             mode,
             output_buffer,
             null_aware,
+            adaptive,
         }
+    }
+
+    /// Replaces `self.right` with a typed empty stream, immediately releasing
+    /// any buffered replay reservations or child stream resources.
+    fn release_right_stream(&mut self) {
+        let right_schema = self.right.schema();
+        self.right = Box::pin(EmptyRecordBatchStream::new(right_schema));
+    }
+
+    /// Updates `self.state`, immediately releasing `self.right` whenever the
+    /// stream enters [`HashJoinStreamState::Completed`].
+    fn set_state(&mut self, state: HashJoinStreamState) {
+        if matches!(state, HashJoinStreamState::Completed) {
+            self.release_right_stream();
+        }
+        self.state = state;
+    }
+
+    /// Abandons any active adaptive sampling state and returns whether the
+    /// dynamic filter had already been released for this generation.
+    fn abandon_adaptive(&mut self) -> bool {
+        self.adaptive.take().is_some_and(|adaptive| {
+            let _ = adaptive.h.abandon(Reason::Abandoned);
+            adaptive.h.is_filter_released()
+        })
+    }
+
+    /// Terminal error cleanup for sampling, build, and bounds-wait failures.
+    ///
+    /// Releases adaptive state, pending build-report slots, and `self.right`
+    /// immediately so sibling partitions never strand even if the caller retains
+    /// this errored stream without dropping it.
+    fn fail_terminal(
+        &mut self,
+        err: DataFusionError,
+    ) -> Poll<Option<Result<RecordBatch>>> {
+        if self.abandon_adaptive() {
+            self.build_report.detach_without_cancel();
+        } else {
+            self.build_report.cancel_pending();
+        }
+        self.set_state(HashJoinStreamState::Completed);
+        Poll::Ready(Some(Err(err)))
+    }
+
+    /// Polls inputs during the adaptive build-side sampling phase until the
+    /// coordinator reaches a terminal [`Decision`].
+    fn poll_adaptive_sample(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
+        let sample_poll_time = self
+            .adaptive
+            .as_ref()
+            .ok_or_else(|| {
+                internal_datafusion_err!("Expected adaptive state in AdaptiveSample")
+            })?
+            .metrics
+            .sample_poll_time
+            .clone();
+        let _timer = sample_poll_time.timer();
+
+        let mut ready_batches = 0usize;
+
+        loop {
+            let adaptive = self.adaptive.as_deref_mut().ok_or_else(|| {
+                internal_datafusion_err!("Expected adaptive state in AdaptiveSample")
+            })?;
+            let phase = adaptive.h.phase();
+
+            if let Phase::Decided(decision) = phase {
+                self.apply_adaptive_decision(decision)?;
+                return Poll::Ready(Ok(StatefulStreamResult::Continue));
+            }
+
+            match phase {
+                Phase::SampleLeft if !adaptive.lb.eof => {
+                    match adaptive.left.poll_next_unpin(cx) {
+                        Poll::Ready(Some(Ok(batch))) => {
+                            if let Some(bytes) = adaptive.h.admit_batch(
+                                JoinSide::Left,
+                                &mut adaptive.lb,
+                                batch,
+                            )? {
+                                adaptive.metrics.sampled_left_bytes.add(bytes);
+                                ready_batches += 1;
+                                if ready_batches >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL {
+                                    cx.waker().wake_by_ref();
+                                    return Poll::Pending;
+                                }
+                            }
+                            continue;
+                        }
+                        Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(err)),
+                        Poll::Ready(None) => {
+                            let left_schema = adaptive.left.schema();
+                            adaptive.left =
+                                Box::pin(EmptyRecordBatchStream::new(left_schema));
+                            adaptive.lb.eof = true;
+                            adaptive.h.on_eof(JoinSide::Left);
+                            continue;
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+                Phase::SampleRight if !adaptive.rb.eof => {
+                    if !adaptive.entered_sample_right {
+                        adaptive.entered_sample_right = true;
+                        adaptive.metrics.right_sampled.add(1);
+                    }
+                    match self.right.poll_next_unpin(cx) {
+                        Poll::Ready(Some(Ok(batch))) => {
+                            if let Some(bytes) = adaptive.h.admit_batch(
+                                JoinSide::Right,
+                                &mut adaptive.rb,
+                                batch,
+                            )? {
+                                adaptive.metrics.sampled_right_bytes.add(bytes);
+                                ready_batches += 1;
+                                if ready_batches >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL {
+                                    cx.waker().wake_by_ref();
+                                    return Poll::Pending;
+                                }
+                            }
+                            continue;
+                        }
+                        Poll::Ready(Some(Err(err))) => {
+                            adaptive.rb.err = Some(err);
+                            let right_schema = self.right.schema();
+                            self.right =
+                                Box::pin(EmptyRecordBatchStream::new(right_schema));
+                            adaptive.rb.eof = true;
+                            adaptive.h.abandon(Reason::RightError);
+                            continue;
+                        }
+                        Poll::Ready(None) => {
+                            let right_schema = self.right.schema();
+                            self.right =
+                                Box::pin(EmptyRecordBatchStream::new(right_schema));
+                            adaptive.rb.eof = true;
+                            adaptive.h.on_eof(JoinSide::Right);
+                            continue;
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+                Phase::SampleLeft | Phase::ReleasingFilter | Phase::SampleRight => {}
+                Phase::Decided(_) => unreachable!("handled above"),
+            }
+
+            // `seen` is the loop-top `phase` (`SampleLeft`, `ReleasingFilter`, or
+            // `SampleRight`, never `Decided`). Do not re-read `h.phase()` to build
+            // the watch predicate; if the phase has already moved, re-enter the
+            // loop immediately.
+            let seen = phase;
+            if adaptive.h.phase() != seen {
+                adaptive.wait = None;
+                continue;
+            }
+
+            let need_new_wait = match &adaptive.wait {
+                Some((tagged, _)) => *tagged != seen,
+                None => true,
+            };
+            if need_new_wait {
+                #[cfg(test)]
+                adaptive.h.run_before_watch_build_hook();
+
+                let mut rx = adaptive.rx.clone();
+                adaptive.wait = Some((
+                    seen,
+                    Box::pin(async move {
+                        let _ = rx.wait_for(|ph| *ph != seen).await;
+                    }),
+                ));
+            }
+
+            if let Some((_, fut)) = adaptive.wait.as_mut()
+                && fut.as_mut().poll(cx).is_ready()
+            {
+                adaptive.wait = None;
+                continue;
+            }
+
+            return Poll::Pending;
+        }
+    }
+
+    /// Commits the adaptive sampling decision and transitions to `WaitBuildSide`.
+    fn apply_adaptive_decision(&mut self, decision: Decision) -> Result<()> {
+        let adaptive = self
+            .adaptive
+            .take()
+            .ok_or_else(|| internal_datafusion_err!("Missing adaptive state"))?;
+        let filter_released = adaptive.h.is_filter_released();
+        let AdaptiveState {
+            left,
+            lb,
+            rb,
+            on_left,
+            build_args,
+            metrics,
+            ..
+        } = *adaptive;
+
+        match decision {
+            Decision::KeepLeft(_) => {
+                if filter_released {
+                    self.build_report.detach_without_cancel();
+                }
+                let (prefix, left_stream) = lb.into_prefix_and_tail(left);
+                let left_fut = OnceFut::new(collect_left_input(
+                    self.random_state.clone(),
+                    prefix,
+                    left_stream,
+                    on_left,
+                    self.join_metrics.clone(),
+                    need_produce_result_in_final(self.join_type),
+                    1,
+                    self.build_report.has_accumulator(),
+                    build_args.config,
+                    self.null_equality,
+                    build_args.array_map_created_count,
+                ));
+                self.build_side = BuildSide::Initial(BuildSideInitialState { left_fut });
+
+                if rb.has_buffered() || rb.eof {
+                    let empty_right =
+                        Box::pin(EmptyRecordBatchStream::new(self.right.schema()));
+                    let right_tail = std::mem::replace(&mut self.right, empty_right);
+                    self.right = Box::pin(ReplayStream::new(rb, right_tail));
+                }
+            }
+            Decision::SwapRight => {
+                metrics.build_swapped.add(1);
+                self.build_report.detach_without_cancel();
+
+                let swapped_join_type = self.join_type.swap();
+                let empty_right_tail: SendableRecordBatchStream =
+                    Box::pin(EmptyRecordBatchStream::new(self.right.schema()));
+
+                let on_build = std::mem::replace(&mut self.on_right, on_left);
+
+                let (prefix, right_build_tail) =
+                    rb.into_prefix_and_tail(empty_right_tail);
+                let left_fut = OnceFut::new(collect_left_input(
+                    self.random_state.clone(),
+                    prefix,
+                    right_build_tail,
+                    on_build,
+                    self.join_metrics.clone(),
+                    need_produce_result_in_final(swapped_join_type),
+                    1,
+                    false,
+                    build_args.config,
+                    self.null_equality,
+                    build_args.array_map_created_count,
+                ));
+                self.build_side = BuildSide::Initial(BuildSideInitialState { left_fut });
+
+                self.right = Box::pin(ReplayStream::new(lb, left));
+
+                self.filter = self.filter.as_ref().map(JoinFilter::swap);
+                self.join_type = swapped_join_type;
+                for col_idx in &mut self.column_indices {
+                    col_idx.side = col_idx.side.negate();
+                }
+                self.right_side_ordered = false;
+            }
+        }
+
+        self.state = HashJoinStreamState::WaitBuildSide;
+        Ok(())
     }
 
     /// Returns the next state after the build side has been fully collected
@@ -607,11 +916,23 @@ impl HashJoinStream {
             }
 
             return match self.state {
+                HashJoinStreamState::AdaptiveSample => {
+                    match ready!(self.poll_adaptive_sample(cx)) {
+                        Ok(state) => handle_state!(Ok(state)),
+                        Err(err) => return self.fail_terminal(err),
+                    }
+                }
                 HashJoinStreamState::WaitBuildSide => {
-                    handle_state!(ready!(self.collect_build_side(cx)))
+                    match ready!(self.collect_build_side(cx)) {
+                        Ok(state) => handle_state!(Ok(state)),
+                        Err(err) => return self.fail_terminal(err),
+                    }
                 }
                 HashJoinStreamState::WaitPartitionBoundsReport => {
-                    handle_state!(ready!(self.wait_for_partition_bounds_report(cx)))
+                    match ready!(self.wait_for_partition_bounds_report(cx)) {
+                        Ok(state) => handle_state!(Ok(state)),
+                        Err(err) => return self.fail_terminal(err),
+                    }
                 }
                 HashJoinStreamState::FetchProbeBatch => {
                     handle_state!(ready!(self.fetch_probe_batch(cx)))
@@ -647,9 +968,11 @@ impl HashJoinStream {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
         ready!(self.build_report.poll_delivery(cx))?;
-        let build_side = self.build_side.try_as_ready()?;
-        self.state =
-            Self::state_after_build_ready(self.join_type, build_side.left_data.as_ref());
+        let next_state = {
+            let build_side = self.build_side.try_as_ready()?;
+            Self::state_after_build_ready(self.join_type, build_side.left_data.as_ref())
+        };
+        self.set_state(next_state);
         Poll::Ready(Ok(StatefulStreamResult::Continue))
     }
 
@@ -674,9 +997,10 @@ impl HashJoinStream {
         // not the build side (left). The probe-side NULL check happens during process_probe_batch.
         // The probe_side_has_null flag will be set there if any probe batch contains NULL.
 
-        self.state = self.transition_after_build_collected(&left_data);
+        let next_state = self.transition_after_build_collected(&left_data);
 
         self.build_side = BuildSide::Ready(BuildSideReadyState { left_data });
+        self.set_state(next_state);
         Poll::Ready(Ok(StatefulStreamResult::Continue))
     }
 
@@ -936,7 +1260,7 @@ impl HashJoinStream {
         // If limit reached, finish and move to Completed state
         if push_status == PushBatchStatus::LimitReached {
             self.output_buffer.finish()?;
-            self.state = HashJoinStreamState::Completed;
+            self.set_state(HashJoinStreamState::Completed);
             return Ok(StatefulStreamResult::Continue);
         }
 
@@ -962,32 +1286,29 @@ impl HashJoinStream {
         let timer = self.join_metrics.join_time.timer();
 
         if !need_produce_result_in_final(self.join_type) {
-            self.state = HashJoinStreamState::Completed;
+            timer.done();
+            self.set_state(HashJoinStreamState::Completed);
             return Ok(StatefulStreamResult::Continue);
         }
 
-        let build_side = self.build_side.try_as_ready()?;
+        let left_data = Arc::clone(&self.build_side.try_as_ready()?.left_data);
 
         // For null-aware anti join, if probe side had NULL, no rows should be output
         // Check shared atomic state to get global knowledge across all partitions
-        if self.null_aware
-            && build_side
-                .left_data
-                .probe_side_has_null
-                .load(Ordering::Relaxed)
-        {
+        if self.null_aware && left_data.probe_side_has_null.load(Ordering::Relaxed) {
             timer.done();
-            self.state = HashJoinStreamState::Completed;
+            self.set_state(HashJoinStreamState::Completed);
             return Ok(StatefulStreamResult::Continue);
         }
-        if !build_side.left_data.report_probe_completed() {
-            self.state = HashJoinStreamState::Completed;
+        if !left_data.report_probe_completed() {
+            timer.done();
+            self.set_state(HashJoinStreamState::Completed);
             return Ok(StatefulStreamResult::Continue);
         }
 
         // use the global left bitmap to produce the left indices and right indices
         let (mut left_side, mut right_side) = get_final_indices_from_shared_bitmap(
-            build_side.left_data.visited_indices_bitmap(),
+            left_data.visited_indices_bitmap(),
             self.join_type,
             true,
         );
@@ -998,13 +1319,10 @@ impl HashJoinStream {
         // Use shared atomic state to get global knowledge across all partitions
         if self.null_aware
             && self.join_type == JoinType::LeftAnti
-            && build_side
-                .left_data
-                .probe_side_non_empty
-                .load(Ordering::Relaxed)
+            && left_data.probe_side_non_empty.load(Ordering::Relaxed)
         {
             // Since null_aware validation ensures single column join, we only check the first column
-            let build_key_column = &build_side.left_data.values()[0];
+            let build_key_column = &left_data.values()[0];
 
             // Filter out indices where the key is NULL
             let filtered_indices: Vec<u64> = left_side
@@ -1032,14 +1350,14 @@ impl HashJoinStream {
 
         timer.done();
 
-        self.state = HashJoinStreamState::Completed;
+        self.set_state(HashJoinStreamState::Completed);
 
         // Push final unmatched indices to output buffer
         if !left_side.is_empty() {
             let empty_right_batch = RecordBatch::new_empty(self.right.schema());
             let batch = build_batch_from_indices(
                 &self.schema,
-                build_side.left_data.batch(),
+                left_data.batch(),
                 &empty_right_batch,
                 &left_side,
                 &right_side,
