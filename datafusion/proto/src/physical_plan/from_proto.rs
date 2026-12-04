@@ -254,21 +254,19 @@ pub fn parse_physical_expr_with_converter(
 
             let config_options = Arc::clone(ctx.task_ctx().session_config().options());
 
-            Arc::new(
-                ScalarFunctionExpr::new(
-                    e.name.as_str(),
-                    scalar_fun_def,
-                    args,
-                    Field::new(
-                        &e.return_field_name,
-                        convert_required!(e.return_type)?,
-                        true,
-                    )
-                    .into(),
-                    config_options,
+            Arc::new(ScalarFunctionExpr::new(
+                e.name.as_str(),
+                scalar_fun_def,
+                args,
+                Field::new(
+                    &e.return_field_name,
+                    convert_required!(e.return_type)?,
+                    e.nullable,
                 )
-                .with_nullable(e.nullable),
-            )
+                .with_metadata(e.return_field_metadata.clone())
+                .into(),
+                config_options,
+            ))
         }
         ExprType::HigherOrderUdf(e) => {
             let func = match &e.fun_definition {

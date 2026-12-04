@@ -23,10 +23,14 @@ use crate::cases::{
     CustomUDWF, CustomUDWFNode, MyAggregateUDF, MyAggregateUdfNode, MyHigherOrderUDF,
     MyHigherOrderUdfNode, MyRegexUdf, MyRegexUdfNode,
 };
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
 use datafusion::arrow::compute::kernels::sort::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::functions::core::arrow_metadata;
 use datafusion::logical_expr::{Operator, Volatility, create_udf};
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::Literal;
@@ -47,7 +51,7 @@ use datafusion::physical_plan::{ExecutionPlan, InputOrderMode, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
+use datafusion_common::{Result, internal_datafusion_err, not_impl_err, plan_err};
 use datafusion_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion_expr::{
     AggregateUDF, ColumnarValue, HigherOrderUDF, ScalarFunctionArgs, ScalarUDF,
@@ -55,11 +59,15 @@ use datafusion_expr::{
 };
 use datafusion_functions_aggregate::min_max::max_udaf;
 use datafusion_physical_expr::expressions::{LambdaVariable, is_not_null, lambda};
+use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+use datafusion_proto::physical_plan::to_proto::serialize_physical_expr;
 use datafusion_proto::physical_plan::{
-    DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
-    PhysicalProtoConverterExtension,
+    DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+    PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
 };
+use datafusion_proto::protobuf;
 use prost::Message;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::vec;
 
@@ -109,6 +117,384 @@ fn roundtrip_scalar_udf() -> Result<()> {
     ctx.register_udf(udf);
 
     roundtrip_test_with_context(Arc::new(project), &ctx)
+}
+
+// ----------------------------------------------------------------------------
+// Scalar function return field metadata round trips
+// ----------------------------------------------------------------------------
+
+/// Metadata attached to return fields in the tests below. Multiple entries
+/// exercise the map encoding rather than a single key/value pair.
+fn sample_return_field_metadata() -> HashMap<String, String> {
+    [
+        ("unit".to_string(), "ms".to_string()),
+        ("custom_key".to_string(), "custom_value".to_string()),
+    ]
+    .into()
+}
+
+/// A scalar UDF that passes its single `Int64` argument through unchanged.
+///
+/// The UDF derives a metadata-free return field, so any metadata on a
+/// [`ScalarFunctionExpr`] built over it can only come from the explicitly
+/// cached return field -- it is not derivable from the arguments. If the
+/// decoder tried to re-derive the field instead of trusting the wire, the
+/// metadata would be lost, which is exactly what these tests detect.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PassThroughUdf {
+    signature: Signature,
+}
+
+impl PassThroughUdf {
+    fn new() -> Self {
+        Self {
+            signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for PassThroughUdf {
+    fn name(&self) -> &str {
+        "pass_through"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        if matches!(arg_types, [DataType::Int64]) {
+            Ok(DataType::Int64)
+        } else {
+            plan_err!("pass_through only accepts a single Int64 argument")
+        }
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        Ok(args.args[0].clone())
+    }
+}
+
+/// An input plan over a single `Int64` column `a` with the given rows, so
+/// round-tripped plans can be executed.
+fn memory_input(schema: &Arc<Schema>, rows: Vec<i64>) -> Result<Arc<dyn ExecutionPlan>> {
+    let batch =
+        RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(rows))])?;
+    let source = MemorySourceConfig::try_new(&[vec![batch]], Arc::clone(schema), None)?;
+    Ok(DataSourceExec::from_data_source(source) as Arc<dyn ExecutionPlan>)
+}
+
+/// A `ProjectionExec` carrying `ScalarFunctionExpr`s whose cached return
+/// fields have metadata (a non-nullable and a nullable variant, each with
+/// multiple entries that cannot be derived from the arguments) preserves that
+/// metadata through a round trip: the decoded expressions, the decoded plan's
+/// output schema, and the schemas of emitted record batches all keep it. A
+/// nested consumer UDF (`arrow_metadata`), which reads its first argument's
+/// field metadata at evaluation time, observes the preserved metadata in the
+/// decoded plan.
+///
+/// This test deliberately does not use the `Debug`-string comparing helpers:
+/// `HashMap` iteration order is randomized, which would make a debug
+/// comparison flaky for multi-entry metadata. Fields are compared
+/// semantically instead (name, data type, nullability, and metadata map).
+#[tokio::test]
+async fn roundtrip_scalar_udf_return_field_metadata_projection() -> Result<()> {
+    let metadata = sample_return_field_metadata();
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let input = memory_input(&schema, vec![1, 2, 3])?;
+
+    let udf = Arc::new(ScalarUDF::from(PassThroughUdf::new()));
+    let config_options = Arc::new(ConfigOptions::default());
+
+    let expected_non_nullable =
+        Field::new("f", DataType::Int64, false).with_metadata(metadata.clone());
+    let expected_nullable =
+        Field::new("f", DataType::Int64, true).with_metadata(metadata.clone());
+
+    let annotated_non_nullable = Arc::new(ScalarFunctionExpr::new(
+        "pass_through",
+        Arc::clone(&udf),
+        vec![col("a", &schema)?],
+        expected_non_nullable.clone().into(),
+        Arc::clone(&config_options),
+    ));
+    let annotated_nullable = Arc::new(ScalarFunctionExpr::new(
+        "pass_through",
+        Arc::clone(&udf),
+        vec![col("a", &schema)?],
+        expected_nullable.clone().into(),
+        Arc::clone(&config_options),
+    ));
+
+    // A consumer UDF that reads its first argument's return field metadata at
+    // evaluation time. If the metadata is lost anywhere in the round trip the
+    // lookup yields NULL instead of "ms".
+    let reads_metadata = Arc::new(ScalarFunctionExpr::new(
+        "arrow_metadata",
+        arrow_metadata(),
+        vec![
+            Arc::clone(&annotated_non_nullable) as Arc<dyn PhysicalExpr>,
+            lit(ScalarValue::Utf8(Some("unit".to_string()))),
+        ],
+        Field::new("f", DataType::Utf8, true).into(),
+        Arc::clone(&config_options),
+    ));
+
+    let projection = ProjectionExec::try_new(
+        vec![
+            ProjectionExpr {
+                expr: Arc::clone(&annotated_non_nullable) as Arc<dyn PhysicalExpr>,
+                alias: "annotated_non_nullable".to_string(),
+            },
+            ProjectionExpr {
+                expr: Arc::clone(&annotated_nullable) as Arc<dyn PhysicalExpr>,
+                alias: "annotated_nullable".to_string(),
+            },
+            ProjectionExpr {
+                expr: reads_metadata,
+                alias: "unit".to_string(),
+            },
+        ],
+        input,
+    )?;
+
+    let ctx = SessionContext::new();
+    ctx.register_udf(udf.as_ref().clone());
+
+    let bytes = physical_plan_to_bytes(Arc::new(projection) as Arc<dyn ExecutionPlan>)?;
+    let decoded = physical_plan_from_bytes(bytes.as_ref(), ctx.task_ctx().as_ref())?;
+
+    // The decoded expressions keep the exact return fields.
+    let decoded_projection = decoded
+        .downcast_ref::<ProjectionExec>()
+        .expect("expected ProjectionExec after roundtrip");
+    let decoded_non_nullable = decoded_projection.expr()[0]
+        .expr
+        .downcast_ref::<ScalarFunctionExpr>()
+        .expect("expected ScalarFunctionExpr after roundtrip");
+    assert_eq!(
+        decoded_non_nullable
+            .return_field(&Schema::empty())?
+            .as_ref(),
+        &expected_non_nullable
+    );
+    let decoded_nullable = decoded_projection.expr()[1]
+        .expr
+        .downcast_ref::<ScalarFunctionExpr>()
+        .expect("expected ScalarFunctionExpr after roundtrip");
+    assert_eq!(
+        decoded_nullable.return_field(&Schema::empty())?.as_ref(),
+        &expected_nullable
+    );
+
+    // The decoded plan's output schema keeps the metadata (the output field
+    // names are the projection aliases).
+    let decoded_schema = decoded.schema();
+    for (index, alias) in [(0, "annotated_non_nullable"), (1, "annotated_nullable")] {
+        let field = decoded_schema.field(index);
+        assert_eq!(field.name(), alias);
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert_eq!(field.metadata(), &metadata);
+    }
+    assert!(!decoded_schema.field(0).is_nullable());
+    assert!(decoded_schema.field(1).is_nullable());
+
+    // Executing the decoded plan emits batches whose schema keeps the
+    // metadata, and the consumer UDF sees the preserved metadata of its
+    // argument's return field.
+    let batches = datafusion::physical_plan::collect(decoded, ctx.task_ctx()).await?;
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 3);
+    for index in 0..2 {
+        assert_eq!(batch.schema().field(index).metadata(), &metadata);
+    }
+    let unit = batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("expected Utf8 column");
+    for row in 0..batch.num_rows() {
+        assert_eq!(unit.value(row), "ms");
+    }
+
+    Ok(())
+}
+
+/// A `FilterExec` whose predicate evaluates a `ScalarFunctionExpr` carrying
+/// return field metadata preserves the metadata through a round trip, so the
+/// predicate observes it at evaluation time. The predicate is
+/// `arrow_metadata(annotated, 'unit') = 'ms'`: without the metadata
+/// `arrow_metadata` returns NULL, the comparison is NULL, and the filter
+/// drops every row -- so keeping all rows proves the metadata survived into
+/// predicate evaluation.
+#[tokio::test]
+async fn roundtrip_scalar_udf_return_field_metadata_filter() -> Result<()> {
+    let metadata = sample_return_field_metadata();
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let input = memory_input(&schema, vec![1, 2, 3])?;
+
+    let udf = Arc::new(ScalarUDF::from(PassThroughUdf::new()));
+    let config_options = Arc::new(ConfigOptions::default());
+    let expected_annotated =
+        Field::new("f", DataType::Int64, false).with_metadata(metadata.clone());
+
+    let annotated = Arc::new(ScalarFunctionExpr::new(
+        "pass_through",
+        Arc::clone(&udf),
+        vec![col("a", &schema)?],
+        expected_annotated.clone().into(),
+        Arc::clone(&config_options),
+    ));
+
+    let reads_metadata = Arc::new(ScalarFunctionExpr::new(
+        "arrow_metadata",
+        arrow_metadata(),
+        vec![
+            Arc::clone(&annotated) as Arc<dyn PhysicalExpr>,
+            lit(ScalarValue::Utf8(Some("unit".to_string()))),
+        ],
+        Field::new("f", DataType::Utf8, true).into(),
+        Arc::clone(&config_options),
+    ));
+    let predicate = Arc::new(BinaryExpr::new(
+        reads_metadata,
+        Operator::Eq,
+        lit(ScalarValue::Utf8(Some("ms".to_string()))),
+    ));
+
+    let filter = FilterExec::try_new(predicate, input)?;
+
+    let ctx = SessionContext::new();
+    ctx.register_udf(udf.as_ref().clone());
+
+    let bytes = physical_plan_to_bytes(Arc::new(filter) as Arc<dyn ExecutionPlan>)?;
+    let decoded = physical_plan_from_bytes(bytes.as_ref(), ctx.task_ctx().as_ref())?;
+
+    // The decoded predicate keeps the annotated expression's exact return
+    // field, including its metadata.
+    let decoded_filter = decoded
+        .downcast_ref::<FilterExec>()
+        .expect("expected FilterExec after roundtrip");
+    let binary = decoded_filter
+        .predicate()
+        .downcast_ref::<BinaryExpr>()
+        .expect("expected BinaryExpr predicate after roundtrip");
+    let decoded_consumer = binary
+        .left()
+        .downcast_ref::<ScalarFunctionExpr>()
+        .expect("expected ScalarFunctionExpr predicate operand");
+    let decoded_annotated = decoded_consumer.args()[0]
+        .downcast_ref::<ScalarFunctionExpr>()
+        .expect("expected annotated ScalarFunctionExpr argument");
+    assert_eq!(
+        decoded_annotated.return_field(&Schema::empty())?.as_ref(),
+        &expected_annotated
+    );
+
+    // Executing the decoded filter keeps every row: the predicate observed
+    // the preserved metadata.
+    let batches = datafusion::physical_plan::collect(decoded, ctx.task_ctx()).await?;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+    let values = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("expected Int64 column");
+    assert_eq!(values.values(), &[1, 2, 3]);
+
+    Ok(())
+}
+
+/// A `ScalarFunctionExpr` without return field metadata round trips with an
+/// empty metadata map, and a `PhysicalScalarUdfNode` without the metadata map
+/// -- as produced by encoders predating `return_field_metadata` -- decodes
+/// cleanly into a metadata-free return field.
+#[test]
+fn roundtrip_scalar_udf_without_return_field_metadata() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+    let input = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+
+    let udf = Arc::new(ScalarUDF::from(PassThroughUdf::new()));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "pass_through",
+        Arc::clone(&udf),
+        vec![col("a", &schema)?],
+        Field::new("f", DataType::Int64, true).into(),
+        Arc::new(ConfigOptions::default()),
+    ));
+
+    let projection = ProjectionExec::try_new(
+        vec![ProjectionExpr {
+            expr: Arc::clone(&expr),
+            alias: "a".to_string(),
+        }],
+        input,
+    )?;
+
+    let ctx = SessionContext::new();
+    ctx.register_udf(udf.as_ref().clone());
+
+    let bytes = physical_plan_to_bytes(Arc::new(projection) as Arc<dyn ExecutionPlan>)?;
+    let decoded = physical_plan_from_bytes(bytes.as_ref(), ctx.task_ctx().as_ref())?;
+
+    let decoded_projection = decoded
+        .downcast_ref::<ProjectionExec>()
+        .expect("expected ProjectionExec after roundtrip");
+    let decoded_expr = decoded_projection.expr()[0]
+        .expr
+        .downcast_ref::<ScalarFunctionExpr>()
+        .expect("expected ScalarFunctionExpr after roundtrip");
+    let decoded_field = decoded_expr.return_field(&Schema::empty())?;
+    assert_eq!(decoded_field.name(), "f");
+    assert_eq!(decoded_field.data_type(), &DataType::Int64);
+    assert!(decoded_field.is_nullable());
+    assert!(decoded_field.metadata().is_empty());
+
+    // The wire form of a metadata-free expression carries no metadata map.
+    let codec = DefaultPhysicalExtensionCodec {};
+    let proto = serialize_physical_expr(&expr, &codec)?;
+    let Some(protobuf::physical_expr_node::ExprType::ScalarUdf(node)) =
+        proto.expr_type.as_ref()
+    else {
+        panic!("expected a ScalarUdf expression, got {proto:?}");
+    };
+    assert!(node.return_field_metadata.is_empty());
+
+    // Legacy decoding: a node without the metadata map (tag 7 absent, as
+    // written by encoders predating `return_field_metadata`) decodes cleanly
+    // into a metadata-free return field.
+    let legacy_node = protobuf::PhysicalExprNode {
+        expr_id: None,
+        expr_type: Some(protobuf::physical_expr_node::ExprType::ScalarUdf(
+            protobuf::PhysicalScalarUdfNode {
+                name: "pass_through".to_string(),
+                args: vec![],
+                fun_definition: None,
+                return_type: Some((&DataType::Int64).try_into()?),
+                nullable: true,
+                return_field_name: "f".to_string(),
+                return_field_metadata: HashMap::new(),
+            },
+        )),
+    };
+    let task_ctx = ctx.task_ctx();
+    let decode_ctx = PhysicalPlanDecodeContext::new(&task_ctx, &codec);
+    let decoded_expr = DefaultPhysicalProtoConverter {}.proto_to_physical_expr(
+        &legacy_node,
+        &schema,
+        &decode_ctx,
+    )?;
+    let decoded_expr = decoded_expr
+        .downcast_ref::<ScalarFunctionExpr>()
+        .expect("expected ScalarFunctionExpr after legacy decode");
+    let decoded_field = decoded_expr.return_field(&Schema::empty())?;
+    assert_eq!(decoded_field.name(), "f");
+    assert_eq!(decoded_field.data_type(), &DataType::Int64);
+    assert!(decoded_field.is_nullable());
+    assert!(decoded_field.metadata().is_empty());
+
+    Ok(())
 }
 
 #[derive(Debug)]
