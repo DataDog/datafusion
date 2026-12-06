@@ -68,15 +68,21 @@ use crate::execution_plan::{Boundedness, EmissionType};
 use crate::filter::FilterExecBuilder;
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::hash_utils::create_hashes;
+use crate::joins::hash_join::adaptive::{
+    AdaptiveBuildCoordinator, Claim, Decision, Phase, Reason, ReplayStream, SideBuf,
+    Ticket,
+};
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::joins::hash_join::adaptive::{
-    Decision, GateReleaseGuard, Phase, Reason, TestGate, install_filter_release_pause,
+    GateReleaseGuard, TestGate, install_filter_release_pause,
 };
-use crate::joins::hash_join::adaptive::{ReplayStream, SideBuf};
 use crate::joins::hash_join::exec::HashJoinExec;
+use crate::joins::hash_join::shared_bounds::{
+    SharedBuildAccumulator, make_partitioned_accumulator_for_test,
+};
 use crate::joins::utils::{ColumnIndex, JoinFilter};
 use crate::joins::{JoinOn, PartitionMode};
-use crate::metrics::MetricsSet;
+use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::repartition::REPARTITION_RANDOM_STATE;
 use crate::repartition::RepartitionExec;
@@ -222,6 +228,209 @@ fn assert_no_adaptive_metrics(metrics: &MetricsSet) {
             metrics.sum_by_name(name)
         );
     }
+}
+
+/// Builds a coordinator with explicit per-side sampling caps so asymmetric
+/// probe budgets can be exercised with tiny fixtures.
+fn make_coordinator_with_caps(
+    p: usize,
+    left_cap: usize,
+    probe_cap: usize,
+    probe_hash_entry_bytes: usize,
+    batch_size: usize,
+) -> (
+    Arc<SharedBuildAccumulator>,
+    Arc<AdaptiveBuildCoordinator>,
+    ExecutionPlanMetricsSet,
+) {
+    let acc = Arc::new(make_partitioned_accumulator_for_test(p));
+    let metrics = ExecutionPlanMetricsSet::new();
+    let coord = AdaptiveBuildCoordinator::new_with_caps(
+        p,
+        left_cap,
+        probe_cap,
+        probe_hash_entry_bytes,
+        batch_size,
+        &acc,
+        &metrics,
+    );
+    (acc, coord, metrics)
+}
+
+fn coordinator_ticket(coord: &Arc<AdaptiveBuildCoordinator>, partition: usize) -> Ticket {
+    let Claim::Adaptive(t) = coord.claim(partition) else {
+        panic!("expected adaptive ticket for partition {partition}");
+    };
+    t
+}
+
+#[test]
+fn adaptive_asymmetric_probe_cap_keeps_moderate_left_and_dynamic_filter() {
+    // The planned build (left) side is capped by the configured threshold on
+    // retained buffer bytes alone: 5_000 sampled bytes fit the 10_000-byte
+    // left cap, so the join keeps the planned build side and its dynamic
+    // filter even though the bytes far exceed the tighter 200-byte probe cap.
+    let (acc, coord, _metrics) = make_coordinator_with_caps(1, 10_000, 200, 16, 1024);
+    let t0 = coordinator_ticket(&coord, 0);
+    t0.on_batch(JoinSide::Left, 5_000, 1);
+    assert_eq!(coord.phase(), Phase::SampleLeft);
+    t0.on_eof(JoinSide::Left);
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::LeftSmall))
+    );
+    assert!(!coord.is_filter_released());
+    assert!(!acc.is_filter_complete_for_test());
+}
+
+#[test]
+fn adaptive_asymmetric_probe_cap_rejects_marginal_near_tie_swap() {
+    // The planned build side crosses the 10_000-byte threshold, so the dynamic
+    // filter is released and the planned probe side is sampled. This is a
+    // genuine near tie: the probe side's sampled bytes (9_900) are barely
+    // below the sampled left bytes (10_001), yet they still exceed the tighter
+    // 200-byte probe cap (9_900 + 1 row * 16 B effective bytes). Such a
+    // low-benefit marginal swap must be rejected.
+    let (acc, coord, metrics) = make_coordinator_with_caps(1, 10_000, 200, 16, 1024);
+    let t0 = coordinator_ticket(&coord, 0);
+    t0.on_batch(JoinSide::Left, 10_001, 2);
+    assert_eq!(coord.phase(), Phase::SampleRight);
+    assert!(coord.is_filter_released());
+    assert!(acc.is_filter_complete_for_test());
+
+    t0.on_batch(JoinSide::Right, 9_900, 1);
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
+    );
+    assert_eq!(
+        metric_sum(
+            &metrics.clone_inner(),
+            "adaptive_decision_reason_right_crossed"
+        ),
+        1
+    );
+}
+
+#[test]
+fn adaptive_asymmetric_probe_cap_swaps_within_probe_budget() {
+    // Once the planned build side crosses its threshold, the planned probe
+    // side swaps in when its effective bytes (sampled bytes plus the per-row
+    // hash-entry estimate) fit the tighter probe cap: 100 bytes + 5 rows * 16 B
+    // = 180 <= 200.
+    let (acc, coord, metrics) = make_coordinator_with_caps(1, 10_000, 200, 16, 1024);
+    let t0 = coordinator_ticket(&coord, 0);
+    t0.on_batch(JoinSide::Left, 20_000, 2);
+    assert_eq!(coord.phase(), Phase::SampleRight);
+
+    t0.on_batch(JoinSide::Right, 100, 5);
+    assert_eq!(coord.phase(), Phase::SampleRight);
+    t0.on_eof(JoinSide::Right);
+    assert_eq!(coord.phase(), Phase::Decided(Decision::SwapRight));
+    assert_eq!(
+        metric_sum(
+            &metrics.clone_inner(),
+            "adaptive_decision_reason_swap_right"
+        ),
+        1
+    );
+    assert!(acc.is_filter_complete_for_test());
+}
+
+#[test]
+fn adaptive_probe_hash_entry_estimate_charges_probe_rows_only() {
+    // Symmetric byte caps: both sides share the same 10_000-byte budget and
+    // batch/row guards, so any behavioral difference comes purely from the
+    // per-row hash-entry estimate charged to the probe side alone.
+    let (acc, coord, _metrics) = make_coordinator_with_caps(1, 10_000, 10_000, 16, 1024);
+    let t0 = coordinator_ticket(&coord, 0);
+    // 1_000 narrow (zero-byte) rows on the planned build side are not charged
+    // the estimate: the left side stays within its budget, keeps the planned
+    // build side, and preserves the dynamic filter.
+    t0.on_batch(JoinSide::Left, 0, 1_000);
+    t0.on_eof(JoinSide::Left);
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::LeftSmall))
+    );
+    assert!(!coord.is_filter_released());
+    assert!(!acc.is_filter_complete_for_test());
+
+    // The same 1_000 narrow rows on the planned probe side are charged 16 B of
+    // hash-table state per row: 0 bytes + 1_000 * 16 B = 16_000 > 10_000, so
+    // swapping is rejected even though raw probe bytes fit the budget.
+    let (_acc2, coord2, _metrics2) =
+        make_coordinator_with_caps(1, 10_000, 10_000, 16, 1024);
+    let r0 = coordinator_ticket(&coord2, 0);
+    r0.on_batch(JoinSide::Left, 20_000, 1);
+    assert_eq!(coord2.phase(), Phase::SampleRight);
+    r0.on_batch(JoinSide::Right, 0, 1_000);
+    assert_eq!(
+        coord2.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
+    );
+}
+
+#[test]
+fn adaptive_probe_cap_clamped_to_internal_maximum_for_large_thresholds() {
+    // With a large configured threshold, the planned build side is capped by
+    // the full threshold while swap eligibility is clamped to the internal
+    // 32 MiB probe maximum.
+    let acc = Arc::new(make_partitioned_accumulator_for_test(1));
+    let metrics = ExecutionPlanMetricsSet::new();
+    let coord =
+        AdaptiveBuildCoordinator::new(1, 256 * 1024 * 1024, 1024 * 1024, &acc, &metrics);
+    let t0 = coordinator_ticket(&coord, 0);
+    // A 33 MiB planned build side still fits the configured 256 MiB threshold.
+    t0.on_batch(JoinSide::Left, 33 * 1024 * 1024, 1);
+    assert_eq!(coord.phase(), Phase::SampleLeft);
+    t0.on_eof(JoinSide::Left);
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::LeftSmall))
+    );
+    assert!(!coord.is_filter_released());
+
+    // Swap eligibility is clamped to 32 MiB effective probe bytes: a probe
+    // side one effective byte over the clamp is rejected even though the
+    // configured threshold would admit it. One sampled right row charges the
+    // 16 B/row estimate: 32 MiB - 15 raw bytes + 1 row * 16 B = 32 MiB + 1.
+    let acc2 = Arc::new(make_partitioned_accumulator_for_test(1));
+    let metrics2 = ExecutionPlanMetricsSet::new();
+    let coord2 = AdaptiveBuildCoordinator::new(
+        1,
+        256 * 1024 * 1024,
+        1024 * 1024,
+        &acc2,
+        &metrics2,
+    );
+    let r0 = coordinator_ticket(&coord2, 0);
+    r0.on_batch(JoinSide::Left, 256 * 1024 * 1024 + 1, 1);
+    assert_eq!(coord2.phase(), Phase::SampleRight);
+    r0.on_batch(JoinSide::Right, 32 * 1024 * 1024 - 15, 1);
+    assert_eq!(
+        coord2.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
+    );
+
+    // ... while a probe side exactly at the clamp stays eligible and swaps:
+    // 32 MiB - 16 raw bytes + 1 row * 16 B = 32 MiB effective bytes.
+    let acc3 = Arc::new(make_partitioned_accumulator_for_test(1));
+    let metrics3 = ExecutionPlanMetricsSet::new();
+    let coord3 = AdaptiveBuildCoordinator::new(
+        1,
+        256 * 1024 * 1024,
+        1024 * 1024,
+        &acc3,
+        &metrics3,
+    );
+    let s0 = coordinator_ticket(&coord3, 0);
+    s0.on_batch(JoinSide::Left, 256 * 1024 * 1024 + 1, 1);
+    assert_eq!(coord3.phase(), Phase::SampleRight);
+    s0.on_batch(JoinSide::Right, 32 * 1024 * 1024 - 16, 1);
+    assert_eq!(coord3.phase(), Phase::SampleRight);
+    s0.on_eof(JoinSide::Right);
+    assert_eq!(coord3.phase(), Phase::Decided(Decision::SwapRight));
 }
 
 fn make_ctx_with(

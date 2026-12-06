@@ -20,6 +20,18 @@
 //! Coordinates all partitions of a partitioned hash join through a bounded
 //! sampling phase before committing to either building the planned left side
 //! (`KeepLeft`) or swapping build and probe roles in-stream (`SwapRight`).
+//!
+//! Sampling limits are asymmetric by design. The planned build (left) side is
+//! capped by the configured byte threshold plus internal batch and row guards
+//! (never the per-row hash-entry estimate); finishing within all of these
+//! limits keeps the planned build side and preserves its dynamic-filter
+//! pushdown. Crossing any limit discharges the dynamic filter to `true`
+//! before the planned probe (right) side is sampled, whose swap eligibility
+//! uses a tighter budget that also charges an internal per-row hash-table
+//! entry estimate (see [`MAX_ADAPTIVE_PROBE_BYTES`] and
+//! [`ADAPTIVE_PROBE_HASH_ENTRY_BYTES`]). These guards reject low-benefit
+//! swaps, such as marginal near ties and large narrow-key probe sides whose
+//! memory savings are negligible.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -46,6 +58,22 @@ use crate::metrics::{
 };
 use crate::stream::EmptyRecordBatchStream;
 use crate::{RecordBatchStream, SendableRecordBatchStream};
+
+/// Internal upper bound on the effective sampled bytes of a planned probe
+/// (right) side that may still swap in as the build side, regardless of how
+/// large the configured build-side sampling threshold is. Swap eligibility is
+/// capped tighter than build-side sampling so low-benefit swaps, such as
+/// marginal near ties, are rejected.
+const MAX_ADAPTIVE_PROBE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Internal estimate of hash-table state charged per sampled probe (right)
+/// row when deciding swap eligibility, mirroring the 16-byte `(hash, row
+/// index)` slot stored by the join hash map. Explicitly `16` instead of
+/// `size_of::<(u64, u32)>()`, which is only 12 bytes on some 32-bit targets.
+/// Only the planned probe side is charged this estimate; the planned build
+/// side is judged on retained buffer bytes alone so it keeps dynamic-filter
+/// pushdown whenever it finishes within all sampling limits.
+const ADAPTIVE_PROBE_HASH_ENTRY_BYTES: usize = 16;
 
 /// Coordinator lifecycle phase shared across all partitions of a build generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +219,16 @@ struct Inner {
 /// belonging to one build generation.
 pub(super) struct AdaptiveBuildCoordinator {
     p: usize,
-    cap: usize,
+    /// Cap on retained sampled buffer bytes for the planned build (left) side,
+    /// taken from `hash_join_adaptive_build_side_threshold_bytes`.
+    left_cap: usize,
+    /// Tighter cap on effective sampled bytes (retained buffer bytes plus the
+    /// per-row hash-entry estimate) for the planned probe (right) side to be
+    /// allowed to swap in as the build side.
+    probe_cap: usize,
+    /// Per-row hash-table state estimate charged to sampled probe (right)
+    /// batches only.
+    probe_hash_entry_bytes: usize,
     max_batches: usize,
     max_rows: usize,
     accumulator: Weak<SharedBuildAccumulator>,
@@ -213,6 +250,50 @@ impl AdaptiveBuildCoordinator {
         accumulator: &Arc<SharedBuildAccumulator>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Arc<Self> {
+        Self::from_caps(
+            p,
+            cap,
+            cap.min(MAX_ADAPTIVE_PROBE_BYTES),
+            ADAPTIVE_PROBE_HASH_ENTRY_BYTES,
+            batch_size,
+            accumulator,
+            metrics,
+        )
+    }
+
+    /// Constructs a coordinator with explicit per-side sampling caps. Unit
+    /// tests use this to exercise asymmetric probe budgets with small
+    /// fixtures instead of the multi-MiB production defaults.
+    #[cfg(test)]
+    pub(super) fn new_with_caps(
+        p: usize,
+        left_cap: usize,
+        probe_cap: usize,
+        probe_hash_entry_bytes: usize,
+        batch_size: usize,
+        accumulator: &Arc<SharedBuildAccumulator>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> Arc<Self> {
+        Self::from_caps(
+            p,
+            left_cap,
+            probe_cap,
+            probe_hash_entry_bytes,
+            batch_size,
+            accumulator,
+            metrics,
+        )
+    }
+
+    fn from_caps(
+        p: usize,
+        left_cap: usize,
+        probe_cap: usize,
+        probe_hash_entry_bytes: usize,
+        batch_size: usize,
+        accumulator: &Arc<SharedBuildAccumulator>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> Arc<Self> {
         let max_batches = 64usize.saturating_mul(p);
         let max_rows = max_batches.saturating_mul(batch_size.max(1));
         let (tx, _rx) = watch::channel(Phase::SampleLeft);
@@ -225,7 +306,9 @@ impl AdaptiveBuildCoordinator {
             });
         Arc::new(Self {
             p,
-            cap,
+            left_cap,
+            probe_cap,
+            probe_hash_entry_bytes,
             max_batches,
             max_rows,
             accumulator: Arc::downgrade(accumulator),
@@ -280,10 +363,28 @@ impl AdaptiveBuildCoordinator {
         crate::joins::hash_join::shared_bounds::completed_partitions_for_test(&acc)
     }
 
-    fn over(&self, side: &Side) -> bool {
-        side.bytes > self.cap
-            || side.batches > self.max_batches
-            || side.rows > self.max_rows
+    /// Returns whether the sampled planned build (left) side crossed its
+    /// sampling limits. The left side is never charged the per-row hash-entry
+    /// estimate; it keeps the planned build side and its dynamic-filter
+    /// pushdown whenever it finishes within all sampling limits.
+    fn left_over(&self, left: &Side) -> bool {
+        left.bytes > self.left_cap
+            || left.batches > self.max_batches
+            || left.rows > self.max_rows
+    }
+
+    /// Returns whether the sampled planned probe (right) side crossed its
+    /// tighter swap-eligibility budget. Effective probe bytes add the internal
+    /// per-row hash-table state estimate to retained buffer bytes so
+    /// narrow-key probe sides that would still build sizeable hash tables do
+    /// not swap in for little memory savings.
+    fn right_over(&self, right: &Side) -> bool {
+        let effective_bytes = right
+            .bytes
+            .saturating_add(right.rows.saturating_mul(self.probe_hash_entry_bytes));
+        effective_bytes > self.probe_cap
+            || right.batches > self.max_batches
+            || right.rows > self.max_rows
     }
 
     fn transition_to_decided_locked(
@@ -367,7 +468,7 @@ impl AdaptiveBuildCoordinator {
                 inner.l.add(bytes, rows);
                 if inner.phase == Phase::SampleLeft
                     && !inner.filter_released
-                    && self.over(&inner.l)
+                    && self.left_over(&inner.l)
                 {
                     inner.filter_released = true;
                     inner.phase = Phase::ReleasingFilter;
@@ -379,7 +480,7 @@ impl AdaptiveBuildCoordinator {
             }
             JoinSide::Right => {
                 inner.r.add(bytes, rows);
-                if inner.phase == Phase::SampleRight && self.over(&inner.r) {
+                if inner.phase == Phase::SampleRight && self.right_over(&inner.r) {
                     self.transition_to_decided_locked(
                         inner,
                         Decision::KeepLeft(Reason::RightCrossed),
@@ -909,11 +1010,14 @@ mod tests {
         a1.on_eof(JoinSide::Left);
         assert_eq!(coord2.phase(), Phase::SampleRight);
 
-        // SwapRight requires EOF from every partition before any right-side sampling limit is crossed.
+        // SwapRight requires EOF from every partition before any right-side
+        // sampling limit is crossed. Effective probe bytes include the per-row
+        // hash-entry estimate: 68 sampled bytes + 2 rows * 16 B = 100 == cap,
+        // exercising the exact equality boundary with a nonzero row charge.
         a0.on_batch(JoinSide::Right, 20, 1);
         a0.on_eof(JoinSide::Right);
         assert_eq!(coord2.phase(), Phase::SampleRight);
-        a1.on_batch(JoinSide::Right, 80, 1);
+        a1.on_batch(JoinSide::Right, 48, 1);
         a1.on_eof(JoinSide::Right);
         assert_eq!(coord2.phase(), Phase::Decided(Decision::SwapRight));
         assert_eq!(

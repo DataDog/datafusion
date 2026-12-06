@@ -1144,10 +1144,20 @@ config_namespace! {
         /// partitioned hash joins.
         ///
         /// When greater than 0, eligible partitioned hash joins sample the planned
-        /// build side up to this threshold before building the hash table. If the
-        /// planned build side exceeds the threshold, the join releases its dynamic
-        /// filter to `true`, samples the planned probe side, and swaps build and probe
-        /// roles in-stream when the planned probe side completes within the threshold.
+        /// build (left) side before building the hash table. If that side finishes
+        /// within all sampling limits (this byte threshold plus internal batch and
+        /// row limits), the join keeps the planned build side and preserves its
+        /// dynamic-filter pushdown. Once the planned build side exceeds any limit,
+        /// the join releases the dynamic filter to `true`, samples the planned
+        /// probe (right) side, and swaps build and probe roles in-stream when the
+        /// probe side completes within its swap-eligibility budget.
+        ///
+        /// Probe-side swap eligibility is capped at `min(threshold_bytes, 32 MiB)`
+        /// effective bytes, charging an internal estimate of 16 bytes of hash-table
+        /// state per sampled probe row (the planned build side is never charged this
+        /// per-row estimate). These guards reject low-benefit swaps, such as
+        /// marginal near-tie swaps and large narrow-key probe sides whose memory
+        /// savings are negligible.
         ///
         /// Non-dynamic-filter cross-input dependencies between the left and right
         /// inputs are not supported when adaptive mode is enabled (inputs must be

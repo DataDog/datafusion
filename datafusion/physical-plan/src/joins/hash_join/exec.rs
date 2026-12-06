@@ -1271,7 +1271,7 @@ impl HashJoinExec {
         Ok(self)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "force_hash_collisions")))]
     pub(super) fn adaptive_coordinator_for_test(
         &self,
     ) -> Option<Arc<AdaptiveBuildCoordinator>> {
