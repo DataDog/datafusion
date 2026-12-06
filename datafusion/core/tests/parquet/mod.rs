@@ -44,6 +44,12 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
+// The adaptive hash-join fixture requires one key per hash partition; under
+// `force_hash_collisions` every row hashes to partition 0, so the join
+// partitions cannot be populated deterministically (the repartitioner sends
+// all rows to partition 0).
+#[cfg(not(feature = "force_hash_collisions"))]
+mod adaptive_hash_join;
 mod content_defined_chunking;
 mod custom_reader;
 mod dynamic_row_group_pruning;

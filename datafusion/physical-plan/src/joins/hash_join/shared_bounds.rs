@@ -253,8 +253,8 @@ pub(crate) struct SharedBuildAccumulator {
     /// result, then broadcasts), so late subscribers simply re-check the
     /// state under the mutex and return immediately.
     completion_notify: Notify,
-    /// Wakes synchronous waiters (e.g. the adaptive filter releaser entering
-    /// `SampleRight` waiting for a competing finalizer) once
+    /// Wakes synchronous waiters (e.g. the adaptive filter releaser waiting
+    /// for a competing finalizer before committing `SwapRight`) once
     /// [`AccumulatorState::completion`] transitions to [`CompletionState::Ready`].
     completion_condvar: Condvar,
     /// Dynamic filter for pushdown to probe side
@@ -496,9 +496,17 @@ impl SharedBuildAccumulator {
     /// until finalization (including `dynamic_filter.mark_complete()`) has
     /// transitioned to [`CompletionState::Ready`].
     ///
-    /// Used when adaptive sampling enters `SampleRight` so `SampleRight` is
-    /// never published while a competing finalizer is still between claiming
-    /// `Finalizing` and calling `mark_complete()`.
+    /// Used by adaptive sampling when the final right-side EOF commits to
+    /// `SwapRight`. Every partition detaches from the accumulator on
+    /// `SwapRight` (see `BuildReportHandle::detach_without_cancel`), so if
+    /// any slot were still pending at that point nobody would ever settle it
+    /// and the filter could never complete. Discharging — settling all slots
+    /// here (publishing the permissive `lit(true)`, since the right side
+    /// becomes the build and no predicate can be derived from it) and
+    /// completing the filter — *before* committing `SwapRight` therefore
+    /// guarantees `wait_complete()` subscribers are released. The wait also
+    /// guarantees `SwapRight` is not published while a competing finalizer is
+    /// still between claiming `Finalizing` and calling `mark_complete()`.
     pub(crate) fn cancel_all_partitions_and_wait(&self) {
         let finalize_input = {
             let mut guard = self.inner.lock();
@@ -537,6 +545,18 @@ impl SharedBuildAccumulator {
         }
     }
 
+    /// Unblocks the shared dynamic filter without completing it.
+    ///
+    /// Used when adaptive sampling crosses the planned build-side limit and
+    /// enters `SampleRight`: the producer cannot publish an initial filter yet
+    /// (it has not decided which side to build), so it tells probe consumers
+    /// awaiting initial filter readiness to stop blocking and start reading;
+    /// the real filter is published later as a runtime update (`KeepLeft`) or
+    /// discharged to `lit(true)` before committing `SwapRight`.
+    pub(crate) fn unblock_filter(&self) {
+        self.dynamic_filter.unblock();
+    }
+
     #[cfg(test)]
     pub(super) fn set_before_finish_hook(
         &self,
@@ -557,6 +577,47 @@ impl SharedBuildAccumulator {
     pub(super) fn is_filter_complete_for_test(&self) -> bool {
         use futures::FutureExt;
         self.dynamic_filter.wait_complete().now_or_never().is_some()
+    }
+
+    /// Returns whether the dynamic filter's initial-readiness wait is
+    /// released: `unblock()` fired OR the filter completed (either resolves
+    /// `wait_unblocked()`). Callers that need "unblocked but still live"
+    /// pair this with `is_filter_complete_for_test`.
+    #[cfg(test)]
+    pub(super) fn is_filter_unblocked_or_complete_for_test(&self) -> bool {
+        use futures::FutureExt;
+        self.dynamic_filter
+            .wait_unblocked()
+            .now_or_never()
+            .is_some()
+    }
+
+    /// Stores one partition's build-side data WITHOUT waiting for the
+    /// generation-wide completion barrier.
+    ///
+    /// Mirrors [`Self::report_build_data`] minus the final wait: the data is
+    /// stored (settling this partition's accumulator slot), and when this
+    /// report settles the last pending slot the caller finalizes the dynamic
+    /// filter immediately. Used by an adaptive partition whose stashed
+    /// right-side error must surface before unrelated still-pending sibling
+    /// left builds settle: the report still counts toward the generation,
+    /// but the stream proceeds straight to probe replay so the caller can
+    /// observe the error and cancel the siblings instead of parking at the
+    /// bounds barrier behind them.
+    pub(crate) fn report_build_data_non_blocking(
+        &self,
+        data: PartitionBuildData,
+    ) -> Result<()> {
+        let finalize_input = {
+            let mut guard = self.inner.lock();
+            self.store_build_data(&mut guard, data)?;
+            self.take_finalize_input_if_ready(&mut guard)
+        };
+
+        if let Some(finalize_input) = finalize_input {
+            self.finish(finalize_input);
+        }
+        Ok(())
     }
 
     fn store_build_data(
@@ -944,6 +1005,42 @@ impl SharedBuildAccumulator {
 impl fmt::Debug for SharedBuildAccumulator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SharedBuildAccumulator")
+    }
+}
+
+/// Completes the shared dynamic filter when the accumulator is destroyed
+/// without having finalized its generation.
+///
+/// The accumulator only ever lives behind [`Arc`] strong references (the
+/// join's build generation plus every live stream's build report), so this
+/// drop runs exactly when the *last* owner is gone: nobody is left to settle
+/// a still-`Pending` slot, publish the terminal filter update, or call
+/// [`DynamicFilterPhysicalExpr::mark_complete`] for this generation.
+/// In-flight finalizers and build reports hold strong references (or borrows
+/// of one), so they can never race this drop, and a late claim that upgrades
+/// the coordinator's weak reference keeps the accumulator alive — completion
+/// here cannot interfere with a live generation.
+///
+/// Without this backstop, a strict `wait_complete()` subscriber holding only
+/// the filter (for example a probe-side consumer that gates on the final
+/// value) would stay parked forever after a partial-startup teardown: a
+/// two-partition join whose partition 0 crosses its adaptive left byte
+/// limit, parks in a pending crossing spill before unblocking the filter, and is
+/// then dropped together with the `HashJoinExec` without ever starting
+/// partition 1 leaves partition 1's slot `Pending`, so [`Self::finish`] never
+/// runs and no watch-channel closure can release the waiter either (the
+/// subscriber's filter reference keeps the sender alive).
+///
+/// Completing here is a pure liveness backstop: the published expression is
+/// whatever the last `update()` left (completion never regresses it), a
+/// filter already completed through [`Self::finish`] is observed as
+/// [`CompletionState::Ready`] and skipped, and `mark_complete()` itself is
+/// idempotent.
+impl Drop for SharedBuildAccumulator {
+    fn drop(&mut self) {
+        if !matches!(self.inner.get_mut().completion, CompletionState::Ready(_)) {
+            self.dynamic_filter.mark_complete();
+        }
     }
 }
 

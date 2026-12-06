@@ -43,7 +43,12 @@ type CurrentExprCache = Arc<RwLock<Option<(u64, Arc<dyn PhysicalExpr>)>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterState {
     /// Filter is in progress and may receive more updates.
-    InProgress { generation: u64 },
+    ///
+    /// `awaitable` is `true` while the producer may still publish an initial
+    /// filter before the probe side starts reading; it flips to `false` when
+    /// [`DynamicFilterPhysicalExpr::unblock`] tells consumers to stop blocking
+    /// on initial filter readiness.
+    InProgress { generation: u64, awaitable: bool },
     /// Filter is complete and will not receive further updates.
     Complete { generation: u64 },
 }
@@ -51,7 +56,7 @@ enum FilterState {
 impl FilterState {
     fn generation(&self) -> u64 {
         match self {
-            FilterState::InProgress { generation }
+            FilterState::InProgress { generation, .. }
             | FilterState::Complete { generation } => *generation,
         }
     }
@@ -62,6 +67,32 @@ impl FilterState {
 /// Any `ExecutionPlan` that uses this expression and holds a reference to it internally should probably also
 /// implement `ExecutionPlan::reset_state` to remain compatible with recursive queries and other situations where
 /// the same `ExecutionPlan` is reused with different data.
+///
+/// # Filter lifecycle and blocked consumers
+///
+/// A dynamic filter starts *blocked*. The producer can update the predicate
+/// with [`Self::update`], finalize it forever with [`Self::mark_complete`],
+/// or grant permission to proceed without a narrowed predicate via
+/// [`Self::unblock`] (see that method for when it applies). Waiting on
+/// [`Self::wait_unblocked`] resolves on [`Self::unblock`] or
+/// [`Self::mark_complete`] — not on [`Self::update`] alone — so only gate on
+/// it when paired with a producer that unblocks or completes independently
+/// of the waiting input; otherwise read immediately and observe updates.
+///
+/// **Deadlock warning:** when the producer uses [`Self::unblock`] (for
+/// example an adaptive `HashJoinExec` that samples both inputs before
+/// deciding which side to build), it may only complete the filter after the
+/// probe side has been read. A probe-side data path that blocks its own
+/// output on [`Self::wait_complete`] can then deadlock — *even if it is a
+/// registered consumer of this filter* — because the join needs probe data
+/// to decide while the probe waits for the completed filter. Probe-side
+/// data paths must either read immediately and observe updates or use
+/// [`Self::wait_unblocked`] (when paired with an independent producer)
+/// instead of [`Self::wait_complete`].
+///
+/// The `unblock()`/`wait_unblocked()` protocol is **process-local**: it
+/// coordinates through shared `Arc` state and a local watch channel and is
+/// not transmitted across protobuf/distributed wire boundaries.
 ///
 /// For more background, please also see the [Dynamic Filters: Passing Information Between Operators During Execution for 25x Faster Queries blog]
 ///
@@ -130,6 +161,13 @@ struct Inner {
     /// This is redundant with the watch channel state, but allows us to return immediately
     /// from `wait_complete()` without subscribing if already complete.
     is_complete: bool,
+    /// Whether consumers should still block waiting for this filter's
+    /// initial readiness. Starts `true`; cleared (sticky) by
+    /// [`DynamicFilterPhysicalExpr::unblock`] when the producer decides it
+    /// will not publish an initial filter before the probe side starts and
+    /// later updates the filter instead. Preserved across `update()` and
+    /// irrelevant once `is_complete` is set (completion ends awaiting too).
+    awaitable: bool,
 }
 
 impl Inner {
@@ -141,6 +179,7 @@ impl Inner {
             generation: 1,
             expr,
             is_complete: false,
+            awaitable: true,
         }
     }
 
@@ -214,7 +253,10 @@ impl DynamicFilterPhysicalExpr {
         children: Vec<Arc<dyn PhysicalExpr>>,
         inner: Arc<dyn PhysicalExpr>,
     ) -> Self {
-        let (state_watch, _) = watch::channel(FilterState::InProgress { generation: 1 });
+        let (state_watch, _) = watch::channel(FilterState::InProgress {
+            generation: 1,
+            awaitable: true,
+        });
         Self {
             children,
             remapped_children: None, // Initially no remapped children
@@ -327,13 +369,15 @@ impl DynamicFilterPhysicalExpr {
         // Load the current inner, increment generation, and store the new one
         let mut current = self.inner.write();
         let new_generation = current.generation + 1;
-        let is_complete = current.is_complete;
+        let (is_complete, awaitable) = (current.is_complete, current.awaitable);
         *current = Inner {
             // Preserve the expression id across updates.
             expression_id: current.expression_id,
             generation: new_generation,
             expr: new_expr,
             is_complete,
+            // An `unblock()` decision is sticky across later updates.
+            awaitable,
         };
         let state = if is_complete {
             FilterState::Complete {
@@ -342,6 +386,7 @@ impl DynamicFilterPhysicalExpr {
         } else {
             FilterState::InProgress {
                 generation: new_generation,
+                awaitable,
             }
         };
         // Publish under the write lock with `send_replace` so the watch channel
@@ -368,6 +413,137 @@ impl DynamicFilterPhysicalExpr {
         });
     }
 
+    /// Signals consumers that they should no longer block waiting for this
+    /// filter's *initial* value.
+    ///
+    /// This is the Trino-style "don't block waiting for an initial dynamic
+    /// filter" escape hatch, as opposed to [`Self::mark_complete`], which
+    /// means "this filter is final forever". Some producers cannot publish a
+    /// useful initial filter before the probe side starts reading (for
+    /// example, an adaptive hash join still deciding which side to build);
+    /// instead of stalling probe-side consumers that gate their first batch
+    /// on filter readiness, the producer calls `unblock()` and publishes the
+    /// real filter later as a runtime update that prunes the remaining probe
+    /// work.
+    ///
+    /// `unblock()` is sticky and idempotent:
+    /// - it does not advance the generation, so [`Self::wait_update`] and
+    ///   generation-based change trackers are unaffected;
+    /// - it does not complete the filter, so strict [`Self::wait_complete`]
+    ///   subscribers keep waiting for the terminal [`Self::update`] plus
+    ///   [`Self::mark_complete`];
+    /// - calling it after it already fired, or after the filter is already
+    ///   complete, is a no-op (a completed filter must never be republished as
+    ///   `InProgress`, which would strand late `wait_complete()` subscribers).
+    ///
+    /// Probe-side data-path consumers that block before yielding data should
+    /// subscribe via [`Self::wait_unblocked`] only when paired with a producer
+    /// known to unblock or complete independently of that input (otherwise
+    /// read immediately and observe updates).
+    ///
+    /// # Process-local signal
+    ///
+    /// `unblock()` only wakes consumers that share this filter's `Arc` state
+    /// in this process. The unblock decision is not part of the
+    /// protobuf/distributed wire format: a deserialized incomplete filter
+    /// starts blocked and follows the producer of the execution that decoded
+    /// it (a completed filter preserves completion across serialization and
+    /// releases [`Self::wait_unblocked`] immediately).
+    pub fn unblock(&self) {
+        let mut current = self.inner.write();
+        if !current.awaitable || current.is_complete {
+            return;
+        }
+        current.awaitable = false;
+        // Publish WITHOUT advancing the generation and WITHOUT completing the
+        // filter, so `wait_update()` / tracker subscribers see no change while
+        // `wait_unblocked()` subscribers are released. Held under the write
+        // lock so a concurrent `mark_complete()` cannot interleave and a
+        // completion-published `Complete` state is never overwritten.
+        self.state_watch.send_replace(FilterState::InProgress {
+            generation: current.generation,
+            awaitable: false,
+        });
+    }
+
+    /// Wait asynchronously until this filter is *unblocked*, without
+    /// necessarily waiting for a narrowed predicate to exist.
+    ///
+    /// Returns as soon as either
+    /// - the producer called [`Self::unblock`] ("don't block waiting for an
+    ///   initial filter": start reading now and pick up later updates), or
+    /// - the filter was completed via [`Self::mark_complete`] (the final
+    ///   value is already published).
+    ///
+    /// Returning on *ordinary completion* is required for liveness: a
+    /// consumer must never hang just because the producer finished its
+    /// filter without ever calling `unblock()`. Both subscribers that parked
+    /// *before* the signal and subscribers arriving *after* it are released,
+    /// using the same subscribe-then-recheck pattern as [`Self::wait_complete`]
+    /// so no wakeup can be lost across the check-to-subscribe window.
+    ///
+    /// # Permission to proceed, not a narrowed predicate
+    ///
+    /// Returning does **not** guarantee that a useful predicate exists: the
+    /// producer may still hold the original placeholder (e.g. `lit(true)`)
+    /// and publish the real predicate later as a runtime update. Treat a
+    /// return as "you may start reading now", then observe later updates via
+    /// [`Self::wait_update`] or generation-based trackers. Note that an
+    /// ordinary [`Self::update`] alone does *not* release this wait.
+    ///
+    /// # Pair only with producers that signal independently of the waiting input
+    ///
+    /// Only await this method when the producer calls `unblock()` or
+    /// `mark_complete()` on its own schedule, independent of the stream that
+    /// is waiting — for example an adaptive `HashJoinExec` that unblocks once
+    /// its build-side sample crosses a limit, whether or not the probe side
+    /// has produced anything. Do **not** use it with self-feeding producers
+    /// such as `SortExec`/TopK, which push their filter into their own input
+    /// and only complete it after consuming that input: a consumer below
+    /// such an operator would never be released.
+    ///
+    /// # Process-local
+    ///
+    /// The unblocked state is process-local shared `Arc` state; it is not
+    /// part of the protobuf/distributed wire format. A deserialized filter
+    /// starts blocked and follows the producer of the execution that decoded
+    /// it.
+    ///
+    /// Producers (e.g.) HashJoinExec may never update the expression or mark it as completed if there are no consumers.
+    /// If you call this method on a dynamic filter created by such a producer and there are no consumers registered this method would wait indefinitely.
+    /// This should not happen under normal operation and would indicate a programming error either in your producer or in DataFusion if the producer is a built in node.
+    pub async fn wait_unblocked(&self) {
+        // Fast path: already unblocked or complete. Both flags live in `Inner`,
+        // so one read guard observes them atomically w.r.t. `unblock()` and
+        // `mark_complete()` (both take the write lock).
+        if self.is_unblocked() {
+            return;
+        }
+
+        // Subscribe before re-checking so a concurrent `unblock()` or
+        // `mark_complete()` between the fast-path check and `subscribe()`
+        // cannot be missed.
+        let mut rx = self.state_watch.subscribe();
+        if self.is_unblocked() {
+            return;
+        }
+        let _ = rx
+            .wait_for(|state| match state {
+                FilterState::InProgress { awaitable, .. } => !*awaitable,
+                FilterState::Complete { .. } => true,
+            })
+            .await;
+    }
+
+    /// Returns whether the initial-readiness wait is already released:
+    /// either `unblock()` already fired or the filter is complete. Both
+    /// flags live in `Inner`, so one read guard observes them atomically
+    /// w.r.t. `unblock()` and `mark_complete()` (both take the write lock).
+    fn is_unblocked(&self) -> bool {
+        let i = self.inner.read();
+        !i.awaitable || i.is_complete
+    }
+
     /// Wait asynchronously for any update to this filter.
     ///
     /// This method will return when [`Self::update`] is called and the generation increases.
@@ -392,6 +568,28 @@ impl DynamicFilterPhysicalExpr {
     ///
     /// Unlike [`Self::wait_update`], this method guarantees that when it returns,
     /// the filter is fully complete with no more updates expected.
+    ///
+    /// Unlike [`Self::wait_unblocked`], this method waits for the filter's
+    /// *final* value: it stays blocked across [`Self::unblock`] — which grants
+    /// permission to proceed without finalizing the filter — until
+    /// [`Self::mark_complete`] fires. Use it only when a consumer cannot act
+    /// on a non-final value; probe-side data-path consumers should either read
+    /// immediately and observe updates, or use [`Self::wait_unblocked`] when
+    /// paired with a producer known to unblock or complete independently of
+    /// that input.
+    ///
+    /// # Deadlock with `unblock()`-based producers
+    ///
+    /// When the producer uses [`Self::unblock`] (for example an adaptive
+    /// `HashJoinExec` that samples both inputs before deciding which side to
+    /// build), it may only complete this filter after the probe side has been
+    /// read. Blocking a probe-side data path on this method can therefore
+    /// deadlock — *even for a registered consumer of this filter* — because
+    /// the join needs probe data to decide while the probe waits for the
+    /// completed filter to yield. A probe input must never require the
+    /// filter's completion to produce its first batch or EOF; use
+    /// [`Self::wait_unblocked`] or leave the producer's adaptive sampling
+    /// disabled.
     ///
     /// Producers (e.g.) HashJoinExec may never update the expression or mark it as completed if there are no consumers.
     /// If you call this method on a dynamic filter created by such a producer and there are no consumers registered this method would wait indefinitely.
@@ -493,6 +691,7 @@ impl DynamicFilterPhysicalExpr {
         } else {
             FilterState::InProgress {
                 generation: inner.generation,
+                awaitable: inner.awaitable,
             }
         };
         let (state_watch, _) = watch::channel(state);
@@ -530,6 +729,9 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             // Fresh cache per derived filter — remap depends on this
             // instance's `remapped_children`, which just changed.
             current_cache: Arc::new(RwLock::new(None)),
+            // The shared inner state and watch channel make `update()`,
+            // `unblock()`, and `mark_complete()` on this filter visible to
+            // every derived filter (and vice versa).
             state_watch: self.state_watch.clone(),
             data_type: Arc::clone(&self.data_type),
             nullable: Arc::clone(&self.nullable),
@@ -710,6 +912,12 @@ impl DynamicFilterPhysicalExpr {
             generation: df.generation,
             expr: inner_expr,
             is_complete: df.is_complete,
+            // The wire format does not carry the `unblock()` decision. A
+            // deserialized filter is driven by a fresh execution whose
+            // producer will `unblock()` or `mark_complete()` as appropriate,
+            // so default to "still awaitable" (matching `Inner::new`) to
+            // keep `wait_unblocked()` consumers live until that signal.
+            awaitable: true,
         };
 
         Ok(Arc::new(Self::from_parts(
@@ -845,6 +1053,9 @@ mod test {
         datatypes::{DataType, Field, Schema},
     };
     use datafusion_common::ScalarValue;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
 
     use super::*;
 
@@ -1023,6 +1234,310 @@ mod test {
 
         // wait_complete should return immediately
         dynamic_filter.wait_complete().await;
+    }
+
+    /// Polls a pinned `()`-valued future once with a no-op waker, asserting the
+    /// expected `Poll` outcome. Used to prove a waiter parks *before* a signal
+    /// fires and resolves *after* it without spawning tasks or sleeping.
+    fn poll_once<F: Future<Output = ()>>(fut: &mut Pin<&mut F>, expected: Poll<()>) {
+        use std::task::{Context, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(fut.as_mut().poll(&mut cx), expected);
+    }
+
+    /// `unblock()` must wake both parked (early) and later (late)
+    /// `wait_unblocked()` subscribers without advancing the generation or
+    /// completing the filter. Waiters that were ALREADY parked on
+    /// `wait_complete()` and `wait_update()` before the signal must stay
+    /// pending across it: `unblock()` neither completes the filter nor
+    /// advances the generation, and strict `wait_complete()` subscribers
+    /// only resolve when `mark_complete()` fires.
+    #[test]
+    fn test_unblock_wakes_early_and_late_wait_unblocked_without_completing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+
+        rt.block_on(async {
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![],
+                lit(true) as Arc<dyn PhysicalExpr>,
+            ));
+            let generation_before = filter.snapshot_generation();
+
+            // Park ALL waiters before the signal: the unblocked waiter, a
+            // strict completion waiter, and an update waiter.
+            let mut early = std::pin::pin!(filter.wait_unblocked());
+            poll_once(&mut early, Poll::Pending);
+            let mut strict = std::pin::pin!(filter.wait_complete());
+            poll_once(&mut strict, Poll::Pending);
+            let mut update_wait = std::pin::pin!(filter.wait_update());
+            poll_once(&mut update_wait, Poll::Pending);
+
+            filter.unblock();
+
+            // The parked unblocked subscriber is woken...
+            poll_once(&mut early, Poll::Ready(()));
+            // ...while the ALREADY-parked strict completion and update
+            // subscribers stay pending across `unblock()`: it neither
+            // completes the filter nor advances the generation.
+            poll_once(&mut strict, Poll::Pending);
+            poll_once(&mut update_wait, Poll::Pending);
+
+            // Late subscribers (arriving after `unblock()`) return
+            // immediately.
+            let mut late = std::pin::pin!(filter.wait_unblocked());
+            poll_once(&mut late, Poll::Ready(()));
+
+            // `unblock()` neither advances the generation nor completes the filter.
+            assert_eq!(filter.snapshot_generation(), generation_before);
+            assert!(!filter.is_complete());
+
+            // The filter remains updateable after `unblock()`; the sticky
+            // unblocked flag survives the update.
+            filter
+                .update(lit(false) as Arc<dyn PhysicalExpr>)
+                .expect("update after unblock must succeed");
+            assert_eq!(filter.snapshot_generation(), generation_before + 1);
+            let mut late_after_update = std::pin::pin!(filter.wait_unblocked());
+            poll_once(&mut late_after_update, Poll::Ready(()));
+
+            // Completing the filter finally releases the strict subscriber.
+            filter.mark_complete();
+            poll_once(&mut strict, Poll::Ready(()));
+            poll_once(&mut update_wait, Poll::Ready(()));
+            assert!(filter.is_complete());
+        });
+    }
+
+    /// `wait_unblocked()` must also wake on ordinary `mark_complete()` *without*
+    /// any `unblock()` call — both early (parked) and late subscribers. A
+    /// consumer awaiting initial filter readiness must never hang because the
+    /// producer finished the filter without unblocking it.
+    #[test]
+    fn test_wait_unblocked_wakes_on_completion_without_unblock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+
+        rt.block_on(async {
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![],
+                lit(true) as Arc<dyn PhysicalExpr>,
+            ));
+
+            // Early subscriber parks before completion.
+            let mut early = std::pin::pin!(filter.wait_unblocked());
+            poll_once(&mut early, Poll::Pending);
+
+            // Ordinary completion WITHOUT `unblock()`.
+            filter
+                .update(lit(false) as Arc<dyn PhysicalExpr>)
+                .expect("update must succeed");
+            filter.mark_complete();
+
+            // The parked subscriber is woken by completion alone...
+            poll_once(&mut early, Poll::Ready(()));
+            // ...and late subscribers arriving after completion return
+            // immediately.
+            let mut late = std::pin::pin!(filter.wait_unblocked());
+            poll_once(&mut late, Poll::Ready(()));
+        });
+    }
+
+    /// On a fresh filter completed WITHOUT any prior `unblock()`, the first
+    /// `unblock()` afterwards must be a pure no-op: the `is_complete` guard
+    /// keeps the published watch state `Complete` at the same generation, so
+    /// late `wait_complete()` subscribers can never be stranded by a
+    /// regressed `InProgress` publication. (Unlike
+    /// `test_unblock_is_sticky_and_never_regresses_completed_watch_state`,
+    /// this filter was never unblocked before completing, so the guard is
+    /// the only thing preventing the regression.)
+    #[test]
+    fn test_unblock_after_fresh_completion_keeps_complete_watch_state() {
+        let filter = DynamicFilterPhysicalExpr::new(vec![], lit(true));
+        let generation = filter.snapshot_generation();
+
+        // Fresh filter: complete WITHOUT any prior `unblock()` call.
+        filter.mark_complete();
+        assert_eq!(
+            *filter.state_watch.subscribe().borrow(),
+            FilterState::Complete { generation }
+        );
+
+        // The FIRST `unblock()` after completion must be a no-op.
+        filter.unblock();
+        assert_eq!(
+            *filter.state_watch.subscribe().borrow(),
+            FilterState::Complete { generation },
+            "unblock() must never regress a completed watch state"
+        );
+        assert_eq!(filter.snapshot_generation(), generation);
+        assert!(filter.is_complete());
+        // The unblocked wait is released by completion alone.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+        rt.block_on(async {
+            filter.wait_unblocked().await;
+        });
+    }
+
+    /// `unblock()` is a sticky idempotent no-op once fired, and it must never
+    /// regress a completed watch channel state back to `InProgress` (which
+    /// would strand late `wait_complete()` subscribers).
+    #[test]
+    fn test_unblock_is_sticky_and_never_regresses_completed_watch_state() {
+        let filter = DynamicFilterPhysicalExpr::new(vec![], lit(true));
+        let generation = filter.snapshot_generation();
+
+        filter.unblock();
+        filter.unblock();
+        assert_eq!(filter.snapshot_generation(), generation);
+        assert!(!filter.is_complete());
+        assert_eq!(
+            *filter.state_watch.subscribe().borrow(),
+            FilterState::InProgress {
+                generation,
+                awaitable: false,
+            }
+        );
+
+        // An update after `unblock()` preserves the sticky flag.
+        filter.update(lit(false)).expect("update must succeed");
+        assert_eq!(
+            *filter.state_watch.subscribe().borrow(),
+            FilterState::InProgress {
+                generation: generation + 1,
+                awaitable: false,
+            }
+        );
+
+        filter.mark_complete();
+        // `unblock()` after completion must not regress the published
+        // `Complete` state back to `InProgress`.
+        filter.unblock();
+        assert_eq!(
+            *filter.state_watch.subscribe().borrow(),
+            FilterState::Complete {
+                generation: generation + 1,
+            }
+        );
+    }
+
+    /// Derived filters (via `with_new_children`) share the inner state and
+    /// watch channel, so `unblock()` and `mark_complete()` on the original
+    /// release waiters parked on any derivation.
+    #[test]
+    fn test_with_new_children_shares_unblock_and_completion_wakeups() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let col_a = col("a", &schema).unwrap();
+        let col_b = col("b", &schema).unwrap();
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col_a)],
+            lit(true) as Arc<dyn PhysicalExpr>,
+        ));
+
+        let derived_expr = Arc::clone(&filter)
+            .with_new_children(vec![Arc::clone(&col_b)])
+            .expect("with_new_children must succeed");
+        let derived = derived_expr
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .expect("derived expr is a DynamicFilterPhysicalExpr");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+
+        rt.block_on(async {
+            // Waiter parked on the *derived* filter is released by `unblock()`
+            // on the *original*.
+            let mut early = std::pin::pin!(derived.wait_unblocked());
+            poll_once(&mut early, Poll::Pending);
+            filter.unblock();
+            poll_once(&mut early, Poll::Ready(()));
+
+            // A strict waiter parked on the derived filter is released by
+            // `mark_complete()` on the original as well.
+            let mut strict = std::pin::pin!(derived.wait_complete());
+            poll_once(&mut strict, Poll::Pending);
+            filter
+                .update(lit(false) as Arc<dyn PhysicalExpr>)
+                .expect("update must succeed");
+            filter.mark_complete();
+            poll_once(&mut strict, Poll::Ready(()));
+        });
+    }
+
+    /// Repeatedly races `signal` (starting with 0 watch receivers) against
+    /// `wait_unblocked()` across two OS threads to exercise the window
+    /// between the fast-path check and `state_watch.subscribe()`. Shared by
+    /// the `unblock()` and ordinary-completion signal variants below.
+    fn race_wait_unblocked_against_cross_thread_signal(
+        signal: fn(&DynamicFilterPhysicalExpr),
+    ) {
+        use std::sync::{Barrier, mpsc};
+        use std::thread;
+        use std::time::Duration;
+
+        const ITERS: usize = 500;
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let runner = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("build current-thread runtime");
+            for _ in 0..ITERS {
+                let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                    vec![],
+                    lit(42) as Arc<dyn PhysicalExpr>,
+                ));
+                let barrier = Arc::new(Barrier::new(2));
+                let producer_filter = Arc::clone(&filter);
+                let producer_barrier = Arc::clone(&barrier);
+
+                let producer = thread::spawn(move || {
+                    producer_barrier.wait();
+                    signal(&producer_filter);
+                });
+
+                barrier.wait();
+                rt.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        filter.wait_unblocked(),
+                    )
+                    .await
+                    .expect("wait_unblocked hung across check-then-subscribe window");
+                });
+                producer.join().expect("producer panicked");
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("wait_unblocked raced signal runs did not finish");
+        runner.join().expect("runner panicked");
+    }
+
+    /// `unblock()` racing `wait_unblocked()` across the check-then-subscribe
+    /// window must never lose the wakeup.
+    #[test]
+    fn test_wait_unblocked_no_lost_wakeup_across_subscribe_window() {
+        race_wait_unblocked_against_cross_thread_signal(|filter| filter.unblock());
+    }
+
+    /// Same lost-wakeup race, but the producer fires ordinary
+    /// `mark_complete()` without ever calling `unblock()`: completion alone
+    /// must release `wait_unblocked()` subscribers.
+    #[test]
+    fn test_wait_unblocked_no_lost_wakeup_racing_completion_without_unblock() {
+        race_wait_unblocked_against_cross_thread_signal(|filter| filter.mark_complete());
     }
 
     #[test]

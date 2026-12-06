@@ -244,6 +244,29 @@ impl BuildReportHandle {
         self.state = BuildReportState::Scheduled;
     }
 
+    /// Submits this partition's build data synchronously WITHOUT parking the
+    /// stream on the generation-wide completion barrier.
+    ///
+    /// Used when a right-side error observed during `SampleRight` is stashed
+    /// in the probe replay and this partition's own local build proves the
+    /// replay runs: the report still settles (and may finalize) this
+    /// partition's accumulator slot, but the stream proceeds straight to
+    /// probe replay so the caller observes the error — and can cancel the
+    /// still-pending siblings — instead of parking behind their left builds
+    /// at [`HashJoinStreamState::WaitPartitionBoundsReport`].
+    fn deliver_non_blocking(&mut self, build_data: PartitionBuildData) -> Result<()> {
+        let Some(build_accumulator) = &self.build_accumulator else {
+            self.finalize();
+            return Ok(());
+        };
+
+        debug_assert!(matches!(self.state, BuildReportState::NotReported));
+        let acc = Arc::clone(build_accumulator);
+        acc.report_build_data_non_blocking(build_data)?;
+        self.state = BuildReportState::Delivered;
+        Ok(())
+    }
+
     fn poll_delivery(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
         if let Some(ref mut fut) = self.waiter {
             ready!(fut.get_shared(cx))?;
@@ -281,9 +304,11 @@ impl BuildReportHandle {
 
     /// Detaches the accumulator without canceling this partition's slot.
     ///
-    /// Used once adaptive sampling has released the dynamic filter on entering
-    /// `SampleRight`, because the partition that triggered the release owns
-    /// discharging and finalizing all accumulator slots.
+    /// Used once adaptive sampling has discharged the dynamic filter
+    /// (publishing `lit(true)` + `mark_complete()` before committing
+    /// `SwapRight`, or any terminal decision reached after that discharge
+    /// began), because the partition that triggered the discharge owns
+    /// settling and finalizing all accumulator slots.
     pub(super) fn detach_without_cancel(&mut self) {
         self.finalize();
         self.build_accumulator = None;
@@ -356,6 +381,10 @@ pub(super) struct HashJoinStream {
     null_aware: bool,
     /// Stream-local state for adaptive build-side sampling (present only while in `AdaptiveSample`)
     adaptive: Option<Box<AdaptiveState>>,
+    /// Whether a right-side error observed during adaptive `SampleRight`
+    /// sampling is stashed inside the probe `ReplayStream` (`rb.err`), so it
+    /// surfaces after the replayed prefix during `FetchProbeBatch`.
+    probe_replay_error_stashed: bool,
 }
 
 impl RecordBatchStream for HashJoinStream {
@@ -367,8 +396,9 @@ impl RecordBatchStream for HashJoinStream {
 impl Drop for HashJoinStream {
     fn drop(&mut self) {
         if self.abandon_adaptive() {
-            // The partition that entered ReleasingFilter/SampleRight owns
-            // discharging and finalizing all accumulator slots; detach without competing.
+            // The partition that entered `ReleasingFilter` before committing
+            // `SwapRight` owns discharging and finalizing all accumulator
+            // slots; detach without competing.
             self.build_report.detach_without_cancel();
         }
     }
@@ -552,6 +582,7 @@ impl HashJoinStream {
             output_buffer,
             null_aware,
             adaptive,
+            probe_replay_error_stashed: false,
         }
     }
 
@@ -572,7 +603,8 @@ impl HashJoinStream {
     }
 
     /// Abandons any active adaptive sampling state and returns whether the
-    /// dynamic filter had already been released for this generation.
+    /// dynamic filter had already been discharged (before committing
+    /// `SwapRight`) for this generation.
     fn abandon_adaptive(&mut self) -> bool {
         self.adaptive.take().is_some_and(|adaptive| {
             let _ = adaptive.h.abandon(Reason::Abandoned);
@@ -624,11 +656,8 @@ impl HashJoinStream {
 
             // Drive any in-flight single-batch spill write to completion
             // before polling children, applying a decision, or parking on the
-            // phase watch: the pending batch's decision was already recorded
-            // (and may own the deferred filter release), and per-partition
-            // retained batches must keep exact arrival order. Parking on the
-            // phase watch instead would strand the partition that claimed the
-            // release (only it can publish `SampleRight` after the write).
+            // phase watch. In particular, the left crossing winner must
+            // finish its write to advance RetainingLeft to SampleRight.
             for (side_buf, sampled_bytes_metric) in [
                 (&mut adaptive.lb, &adaptive.metrics.sampled_left_bytes),
                 (&mut adaptive.rb, &adaptive.metrics.sampled_right_bytes),
@@ -743,12 +772,14 @@ impl HashJoinStream {
                         Poll::Pending => {}
                     }
                 }
-                Phase::SampleLeft | Phase::ReleasingFilter | Phase::SampleRight => {}
+                Phase::SampleLeft
+                | Phase::RetainingLeft
+                | Phase::SampleRight
+                | Phase::ReleasingFilter => {}
                 Phase::Decided(_) => unreachable!("handled above"),
             }
 
-            // `seen` is the loop-top `phase` (`SampleLeft`, `ReleasingFilter`, or
-            // `SampleRight`, never `Decided`). Do not re-read `h.phase()` to build
+            // `seen` is the loop-top nonterminal phase. Do not re-read `h.phase()` to build
             // the watch predicate; if the phase has already moved, re-enter the
             // loop immediately.
             let seen = phase;
@@ -807,6 +838,11 @@ impl HashJoinStream {
                 if filter_released {
                     self.build_report.detach_without_cancel();
                 }
+                // A right-side error observed during `SampleRight` rides the
+                // probe replay: it must surface after the replayed prefix so
+                // the build report below knows to skip the generation-wide
+                // bounds barrier (see `transition_after_build_collected`).
+                self.probe_replay_error_stashed = rb.err.is_some();
                 let (prefix, left_stream) = lb.into_prefix_and_tail(left);
                 let left_fut = OnceFut::new(collect_left_input(
                     self.random_state.clone(),
@@ -901,13 +937,30 @@ impl HashJoinStream {
     /// appropriate [`PartitionBuildData`], schedules the reporting future, and
     /// returns [`HashJoinStreamState::WaitPartitionBoundsReport`]. Otherwise it
     /// delegates to [`Self::state_after_build_ready`].
+    ///
+    /// A partition whose sampled right side errored (the error is stashed in
+    /// its probe `ReplayStream`) reports *non-blocking* when its own local
+    /// build proves the probe replay runs (nonempty build, or a join type
+    /// that still probes on an empty build): it skips the generation-wide
+    /// bounds barrier so the stashed error surfaces immediately instead of
+    /// parking behind unrelated still-pending sibling left builds. The
+    /// report still settles this partition's slot, the replayed prefix still
+    /// precedes the error, and the empty-inner shortcut (`Completed`)
+    /// still discards the error when the join cannot produce rows from an
+    /// empty build.
     fn transition_after_build_collected(
         &mut self,
         left_data: &Arc<JoinLeftData>,
-    ) -> HashJoinStreamState {
+    ) -> Result<HashJoinStreamState> {
         if !self.build_report.has_accumulator() {
-            return Self::state_after_build_ready(self.join_type, left_data.as_ref());
+            return Ok(Self::state_after_build_ready(
+                self.join_type,
+                left_data.as_ref(),
+            ));
         }
+
+        let replay_state =
+            Self::state_after_build_ready(self.join_type, left_data.as_ref());
 
         let pushdown = left_data.membership().clone();
         let bounds = left_data
@@ -937,8 +990,18 @@ impl HashJoinStream {
             ),
         };
 
+        if self.probe_replay_error_stashed
+            && matches!(replay_state, HashJoinStreamState::FetchProbeBatch)
+        {
+            // The local build proves the replayed probe batches (and the
+            // stashed error after them) are observable: report without
+            // parking behind still-pending sibling left builds.
+            self.build_report.deliver_non_blocking(build_data)?;
+            return Ok(HashJoinStreamState::FetchProbeBatch);
+        }
+
         self.build_report.schedule(build_data);
-        HashJoinStreamState::WaitPartitionBoundsReport
+        Ok(HashJoinStreamState::WaitPartitionBoundsReport)
     }
 
     /// Separate implementation function that unpins the [`HashJoinStream`] so
@@ -1043,7 +1106,7 @@ impl HashJoinStream {
         // not the build side (left). The probe-side NULL check happens during process_probe_batch.
         // The probe_side_has_null flag will be set there if any probe batch contains NULL.
 
-        let next_state = self.transition_after_build_collected(&left_data);
+        let next_state = self.transition_after_build_collected(&left_data)?;
 
         self.build_side = BuildSide::Ready(BuildSideReadyState { left_data });
         self.set_state(next_state);

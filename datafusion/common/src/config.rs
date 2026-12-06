@@ -1129,9 +1129,11 @@ config_namespace! {
         /// concurrently being built.
         ///
         /// Without this, hash joins will wait until the full materialization of the build side
-        /// before polling the probe side. This is useful in scenarios where the query is not
-        /// completely CPU bounded, allowing to do some early work concurrently and reducing the
-        /// latency of the query.
+        /// before polling the probe side (except when adaptive build-side sampling is enabled,
+        /// see `hash_join_adaptive_build_side_threshold_bytes`, which samples the probe side
+        /// before the build side is finalized). This is useful in scenarios where the query is
+        /// not completely CPU bounded, allowing to do some early work concurrently and reducing
+        /// the latency of the query.
         ///
         /// Note that when hash join buffering is enabled, the probe side will start eagerly
         /// polling data, not giving time for the producer side of dynamic filters to produce any
@@ -1147,15 +1149,30 @@ config_namespace! {
         /// build (left) side before building the hash table. If that side finishes
         /// within all sampling limits (this byte threshold plus internal batch and
         /// row limits), the join keeps the planned build side and preserves its
-        /// dynamic-filter pushdown. When the planned build side's retained bytes
-        /// exceed this byte threshold, the join releases the dynamic filter to
-        /// `true`, samples the planned probe (right) side, and swaps build and
-        /// probe roles in-stream when the probe side completes within its
-        /// swap-eligibility budget. If instead only the internal batch or row
-        /// limit trips while retained bytes stay within this threshold, the join
-        /// keeps the planned build side and its dynamic-filter pushdown
-        /// immediately without sampling the probe side: a batch- or row-count
-        /// guard crossing is not evidence that the probe side is smaller.
+        /// dynamic-filter pushdown. When the planned build side's retained
+        /// bytes exceed this byte threshold, the join unblocks its dynamic filter
+        /// (probe-side consumers that block before yielding — such as scans
+        /// gating their first batch on initial filter readiness — stop waiting
+        /// and instead pick the filter up as a late runtime update), samples
+        /// the planned probe (right) side, and swaps build and probe roles
+        /// in-stream when the probe side completes within its swap-eligibility
+        /// budget; the swap first discharges the dynamic filter to `true`. If
+        /// instead only the internal batch or row limit trips while retained
+        /// bytes stay within this threshold, the join keeps the planned build
+        /// side and its dynamic-filter pushdown immediately without sampling
+        /// the probe side: a batch- or row-count guard crossing is not evidence
+        /// that the probe side is smaller. When the probe side crosses its
+        /// budget instead, the join keeps the planned build side, finishes
+        /// building it, and publishes the normal build-side predicate, which
+        /// may prune remaining probe work.
+        ///
+        /// **Deadlock warning:** with adaptive sampling enabled, a probe input
+        /// must not require the join's final (completed) filter to produce
+        /// its sampled prefix or EOF. A join that samples the probe before
+        /// finalizing its filter can only complete the filter once the probe
+        /// has been read, so a probe-side consumer blocking on the completed
+        /// filter can wait indefinitely. Read with the current (unblocked)
+        /// predicate instead, or leave the threshold at 0.
         ///
         /// Probe-side swap eligibility is capped at `min(threshold_bytes, 32 MiB)`
         /// effective bytes, charging an internal estimate of 16 bytes of hash-table
