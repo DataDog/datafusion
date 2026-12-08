@@ -152,7 +152,7 @@ const PROBE_FILES: usize = 8;
 const FILLER_PER_FILE: usize = 512;
 
 /// Distinct probe payload of the late-tail matching row (see
-/// `LATE_TAIL_MATCH_FILE`), so a dropped or mis-replayed matching tail row is
+/// `LATE_TAIL_MATCH_FILE`), so a dropped or wrongly replayed matching tail row is
 /// detectable in the full-column parity comparison.
 const LATE_TAIL_PROBE_PAYLOAD: i32 = 777;
 
