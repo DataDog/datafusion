@@ -20,6 +20,16 @@ use arrow::compute::BatchCoalescer;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Result, assert_or_internal_err};
 
+/// Default maximum buffered bytes before [`LimitedBatchCoalescer`] flushes an
+/// in-progress batch early rather than waiting for `target_batch_size` rows.
+///
+/// Prevents wide-row operators (`FilterExec`, `RepartitionExec`,
+/// `HashJoinStream`, `CoalesceBatchesExec`) from buffering hundreds of
+/// megabytes per partition outside DataFusion's `MemoryPool` when rows carry
+/// large strings, JSON, or nested maps/lists. Narrow batches remain well below
+/// 16 MiB at 8,192 rows and continue coalescing to `target_batch_size`.
+pub const DEFAULT_MAX_COALESCE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
 /// Concatenate multiple [`RecordBatch`]es and apply a limit
 ///
 /// See [`BatchCoalescer`] for more details on how this works.
@@ -31,6 +41,9 @@ pub struct LimitedBatchCoalescer {
     total_rows: usize,
     /// Limit: maximum number of rows to fetch, `None` means fetch all rows
     fetch: Option<usize>,
+    /// Maximum buffered bytes before flushing an in-progress batch early.
+    /// `None` disables the byte threshold and flushes strictly by row count.
+    max_batch_bytes: Option<usize>,
     /// Indicates if the coalescer is finished
     finished: bool,
 }
@@ -64,8 +77,16 @@ impl LimitedBatchCoalescer {
                 .with_biggest_coalesce_batch_size(Some(target_batch_size / 2)),
             total_rows: 0,
             fetch,
+            max_batch_bytes: Some(DEFAULT_MAX_COALESCE_BATCH_BYTES),
             finished: false,
         }
+    }
+
+    /// Override the maximum buffered bytes threshold before flushing an
+    /// in-progress batch early. `None` disables byte-based flushing.
+    pub fn with_max_batch_bytes(mut self, max_batch_bytes: Option<usize>) -> Self {
+        self.max_batch_bytes = max_batch_bytes;
+        self
     }
 
     /// Return the schema of the output batches
@@ -116,6 +137,13 @@ impl LimitedBatchCoalescer {
         // Limit not reached, push the entire batch
         self.total_rows += batch.num_rows();
         self.inner.push_batch(batch)?;
+        if let Some(max_bytes) = self.max_batch_bytes
+            && !self.inner.has_completed_batch()
+            && self.inner.get_buffered_rows() > 0
+            && self.inner.size() >= max_bytes
+        {
+            self.inner.finish_buffered_batch()?;
+        }
 
         Ok(PushBatchStatus::Continue)
     }
@@ -371,5 +399,78 @@ mod tests {
         arrow::util::pretty::pretty_format_batches(std::slice::from_ref(batch))
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn test_coalesce_flushes_early_when_byte_cap_reached() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let wide_val = "a".repeat(1024);
+        let make_batch = |rows: usize| {
+            let arr = arrow::array::StringViewArray::from(vec![wide_val.as_str(); rows]);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).unwrap()
+        };
+
+        // 20 batches x 10 rows x 1 KiB = ~200 KiB total, target_batch_size = 8192.
+        // With a 32 KiB byte cap, the coalescer must flush well before 8192 rows
+        // and keep buffered bytes bounded instead of accumulating all 200 KiB.
+        let mut coalescer = LimitedBatchCoalescer::new(Arc::clone(&schema), 8192, None)
+            .with_max_batch_bytes(Some(32 * 1024));
+        let mut outputs = Vec::new();
+        let mut max_buffered_rows = 0;
+        for _ in 0..20 {
+            assert_eq!(
+                coalescer.push_batch(make_batch(10)).unwrap(),
+                PushBatchStatus::Continue
+            );
+            max_buffered_rows =
+                max_buffered_rows.max(coalescer.inner.get_buffered_rows());
+            while let Some(b) = coalescer.next_completed_batch() {
+                outputs.push(b);
+            }
+        }
+        coalescer.finish().unwrap();
+        while let Some(b) = coalescer.next_completed_batch() {
+            outputs.push(b);
+        }
+
+        let total_rows: usize = outputs.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 200);
+        assert!(
+            outputs.len() >= 4,
+            "expected multiple byte-capped flushes, got {}",
+            outputs.len()
+        );
+        assert!(
+            max_buffered_rows < 200,
+            "byte cap should flush before buffering all rows (max buffered={max_buffered_rows})"
+        );
+    }
+
+    #[test]
+    fn test_coalesce_byte_cap_disabled_buffers_to_target_rows() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let wide_val = "b".repeat(1024);
+        let make_batch = |rows: usize| {
+            let arr = arrow::array::StringViewArray::from(vec![wide_val.as_str(); rows]);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)]).unwrap()
+        };
+
+        let mut coalescer = LimitedBatchCoalescer::new(Arc::clone(&schema), 8192, None)
+            .with_max_batch_bytes(None);
+        for _ in 0..20 {
+            coalescer.push_batch(make_batch(10)).unwrap();
+            assert!(coalescer.next_completed_batch().is_none());
+        }
+        coalescer.finish().unwrap();
+        let batch = coalescer.next_completed_batch().unwrap();
+        assert_eq!(batch.num_rows(), 200);
     }
 }
