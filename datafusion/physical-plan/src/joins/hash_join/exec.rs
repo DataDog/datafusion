@@ -79,8 +79,8 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::memory::{RecordBatchMemoryCounter, estimate_memory_size};
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
-    plan_err, project_schema,
+    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, exec_err,
+    internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -91,6 +91,7 @@ use datafusion_physical_expr::equivalence::{
 };
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
@@ -107,13 +108,141 @@ pub(crate) const HASH_JOIN_SEED: SeededRandomState =
 
 const ARRAY_MAP_CREATED_COUNT_METRIC_NAME: &str = "array_map_created_count";
 
+/// RAII guard that signals sibling build partitions to abort if this partition
+/// returns an error or is dropped before completing build-side collection.
+struct BuildAbortGuard {
+    aborted: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl BuildAbortGuard {
+    fn new(aborted: Arc<AtomicBool>) -> Self {
+        Self {
+            aborted,
+            completed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for BuildAbortGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.aborted.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn check_not_aborted(build_aborted: &AtomicBool) -> Result<()> {
+    if build_aborted.load(Ordering::Acquire) {
+        exec_err!(
+            "HashJoin build side aborted by sibling partition failure or cancellation"
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Consolidate `batches` into one `RecordBatch` while reserving the transient
+/// copy in `reservation` before calling `concat_batches`, then immediately
+/// dropping `batches` and reconciling `reservation` to the consolidated size.
+fn concat_batches_tracked(
+    schema: &SchemaRef,
+    mut batches: Vec<RecordBatch>,
+    batches_mem_bytes: usize,
+    reverse: bool,
+    reservation: &mut MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
+    build_aborted: &AtomicBool,
+) -> Result<RecordBatch> {
+    check_not_aborted(build_aborted)?;
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(Arc::clone(schema)));
+    }
+    if batches.len() == 1 {
+        // Reversing a single batch is a no-op; move it out without copying.
+        return Ok(batches.pop().unwrap());
+    }
+    reservation.try_grow(batches_mem_bytes)?;
+    let batch = if reverse {
+        concat_batches(schema, batches.iter().rev())?
+    } else {
+        concat_batches(schema, &batches)?
+    };
+    drop(batches);
+    let actual_bytes = batch.get_array_memory_size();
+    reservation.shrink(batches_mem_bytes);
+    if actual_bytes > batches_mem_bytes {
+        let delta = actual_bytes - batches_mem_bytes;
+        reservation.try_grow(delta)?;
+        metrics.build_mem_used.add(delta);
+    } else if batches_mem_bytes > actual_bytes {
+        reservation.shrink(batches_mem_bytes - actual_bytes);
+    }
+    Ok(batch)
+}
+
+/// Evaluate `on_left` against the consolidated build `batch`, reserving memory
+/// in `reservation` for any non-`Column` computed key expressions (such as
+/// `concat(...)`) before allocating them. Plain `Column` keys share buffers
+/// already reserved in `batch` and incur zero additional reservation.
+fn evaluate_build_keys_tracked(
+    on_left: &[PhysicalExprRef],
+    batch: &RecordBatch,
+    reservation: &mut MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
+    build_aborted: &AtomicBool,
+) -> Result<Vec<ArrayRef>> {
+    check_not_aborted(build_aborted)?;
+    let computed_mask: Vec<bool> = on_left
+        .iter()
+        .map(|expr| expr.downcast_ref::<Column>().is_none())
+        .collect();
+    if batch.num_rows() == 0 || !computed_mask.iter().any(|&c| c) {
+        return evaluate_expressions_to_arrays(on_left, batch);
+    }
+    let estimated_bytes: usize = on_left
+        .iter()
+        .zip(&computed_mask)
+        .filter(|(_, is_computed)| **is_computed)
+        .map(|(expr, _)| {
+            collect_columns(expr)
+                .into_iter()
+                .filter_map(|col| batch.columns().get(col.index()))
+                .map(|arr| arr.get_array_memory_size())
+                .sum::<usize>()
+        })
+        .sum();
+    reservation.try_grow(estimated_bytes)?;
+    let left_values = evaluate_expressions_to_arrays(on_left, batch)?;
+    let actual_bytes: usize = left_values
+        .iter()
+        .zip(&computed_mask)
+        .filter(|(_, is_computed)| **is_computed)
+        .map(|(arr, _)| arr.get_array_memory_size())
+        .sum();
+    if actual_bytes > estimated_bytes {
+        reservation.try_grow(actual_bytes - estimated_bytes)?;
+    } else if estimated_bytes > actual_bytes {
+        reservation.shrink(estimated_bytes - actual_bytes);
+    }
+    metrics.build_mem_used.add(actual_bytes);
+    Ok(left_values)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn try_create_array_map(
     bounds: &Option<PartitionBounds>,
     schema: &SchemaRef,
-    batches: &[RecordBatch],
+    batches: &mut Vec<RecordBatch>,
+    batches_mem_bytes: usize,
     on_left: &[PhysicalExprRef],
     reservation: &mut MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
+    build_aborted: &AtomicBool,
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
@@ -180,10 +309,26 @@ fn try_create_array_map(
     }
 
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
+    check_not_aborted(build_aborted)?;
     reservation.try_grow(mem_size)?;
 
-    let batch = concat_batches(schema, batches)?;
-    let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
+    let owned_batches = std::mem::take(batches);
+    let batch = concat_batches_tracked(
+        schema,
+        owned_batches,
+        batches_mem_bytes,
+        false,
+        reservation,
+        metrics,
+        build_aborted,
+    )?;
+    let left_values = evaluate_build_keys_tracked(
+        on_left,
+        &batch,
+        reservation,
+        metrics,
+        build_aborted,
+    )?;
 
     let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
 
@@ -306,6 +451,7 @@ impl HashJoinExecBuilder {
                 filter: None,
                 join_type,
                 left_fut: Default::default(),
+                build_aborted: Arc::new(AtomicBool::new(false)),
                 random_state: HASH_JOIN_SEED,
                 mode: PartitionMode::Auto,
                 fetch: None,
@@ -406,6 +552,7 @@ impl HashJoinExecBuilder {
     /// Reset runtime state.
     pub fn reset_state(mut self) -> Self {
         self.exec.left_fut = Default::default();
+        self.exec.build_aborted = Arc::new(AtomicBool::new(false));
         self.exec.dynamic_filter = None;
         self.exec.metrics = ExecutionPlanMetricsSet::new();
         self
@@ -451,6 +598,7 @@ impl HashJoinExecBuilder {
             filter,
             join_type,
             left_fut,
+            build_aborted,
             random_state,
             mode,
             metrics,
@@ -498,6 +646,7 @@ impl HashJoinExecBuilder {
             join_type,
             join_schema,
             left_fut,
+            build_aborted,
             random_state,
             mode,
             metrics,
@@ -528,6 +677,7 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
                 join_type: exec.join_type,
                 join_schema: Arc::clone(&exec.join_schema),
                 left_fut: Arc::clone(&exec.left_fut),
+                build_aborted: Arc::clone(&exec.build_aborted),
                 random_state: exec.random_state.clone(),
                 mode: exec.mode,
                 metrics: exec.metrics.clone(),
@@ -757,6 +907,10 @@ pub struct HashJoinExec {
     /// Each output stream waits on the `OnceAsync` to signal the completion of
     /// the hash table creation.
     left_fut: Arc<OnceAsync<JoinLeftData>>,
+    /// Shared abort flag tripped when any build partition errors or is dropped
+    /// before completion, allowing sibling partitions to stop synchronously
+    /// before allocating `JoinHashMap` or `concat_batches`.
+    build_aborted: Arc<AtomicBool>,
     /// Shared the `SeededRandomState` for the hashing algorithm (seeds preserved for serialization)
     random_state: SeededRandomState,
     /// Partitioning mode to use
@@ -1505,6 +1659,7 @@ impl ExecutionPlan for HashJoinExec {
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
+                    Arc::clone(&self.build_aborted),
                 ))
             })?,
             PartitionMode::Partitioned => {
@@ -1525,6 +1680,7 @@ impl ExecutionPlan for HashJoinExec {
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
+                    Arc::clone(&self.build_aborted),
                 ))
             }
             PartitionMode::Auto => {
@@ -2148,6 +2304,7 @@ impl CollectLeftAccumulator {
 /// State for collecting the build-side data during hash join
 struct BuildSideState {
     batches: Vec<RecordBatch>,
+    batches_mem_bytes: usize,
     num_rows: usize,
     metrics: BuildProbeJoinMetrics,
     reservation: MemoryReservation,
@@ -2169,6 +2326,7 @@ impl BuildSideState {
     ) -> Result<Self> {
         Ok(Self {
             batches: Vec::new(),
+            batches_mem_bytes: 0,
             num_rows: 0,
             metrics,
             reservation,
@@ -2239,7 +2397,9 @@ async fn collect_left_input(
     config: Arc<ConfigOptions>,
     null_equality: NullEquality,
     array_map_created_count: Count,
+    build_aborted: Arc<AtomicBool>,
 ) -> Result<JoinLeftData> {
+    let mut abort_guard = BuildAbortGuard::new(Arc::clone(&build_aborted));
     let schema = left_stream.schema();
 
     let should_collect_min_max_for_phj =
@@ -2253,40 +2413,49 @@ async fn collect_left_input(
         should_compute_dynamic_filters || should_collect_min_max_for_phj,
     )?;
 
+    let abort_ref = Arc::clone(&build_aborted);
     let state = left_stream
-        .try_fold(initial, |mut state, batch| async move {
-            // Update accumulators if computing bounds
-            if let Some(ref mut accumulators) = state.bounds_accumulators {
-                for accumulator in accumulators {
-                    accumulator.update_batch(&batch)?;
+        .try_fold(initial, move |mut state, batch| {
+            let abort_ref = Arc::clone(&abort_ref);
+            async move {
+                check_not_aborted(&abort_ref)?;
+                // Update accumulators if computing bounds
+                if let Some(ref mut accumulators) = state.bounds_accumulators {
+                    for accumulator in accumulators {
+                        accumulator.update_batch(&batch)?;
+                    }
                 }
-            }
 
-            // Decide if we spill or not
-            let batch_size = state.memory_counter.count_batch(&batch);
-            // Reserve memory for incoming batch
-            state.reservation.try_grow(batch_size)?;
-            // Update metrics
-            state.metrics.build_mem_used.add(batch_size);
-            state.metrics.build_input_batches.add(1);
-            state.metrics.build_input_rows.add(batch.num_rows());
-            // Update row count
-            state.num_rows += batch.num_rows();
-            // Push batch to output
-            state.batches.push(batch);
-            Ok(state)
+                // Decide if we spill or not
+                let batch_size = state.memory_counter.count_batch(&batch);
+                // Reserve memory for incoming batch
+                state.reservation.try_grow(batch_size)?;
+                state.batches_mem_bytes += batch_size;
+                // Update metrics
+                state.metrics.build_mem_used.add(batch_size);
+                state.metrics.build_input_batches.add(1);
+                state.metrics.build_input_rows.add(batch.num_rows());
+                // Update row count
+                state.num_rows += batch.num_rows();
+                // Push batch to output
+                state.batches.push(batch);
+                Ok(state)
+            }
         })
         .await?;
 
     // Extract fields from state
     let BuildSideState {
-        batches,
+        mut batches,
+        batches_mem_bytes,
         num_rows,
         metrics,
         mut reservation,
         bounds_accumulators,
         memory_counter: _,
     } = state;
+
+    check_not_aborted(&build_aborted)?;
 
     // Compute bounds
     let mut bounds = match bounds_accumulators {
@@ -2304,9 +2473,12 @@ async fn collect_left_input(
         if let Some((array_map, batch, left_value)) = try_create_array_map(
             &bounds,
             &schema,
-            &batches,
+            &mut batches,
+            batches_mem_bytes,
             &on_left,
             &mut reservation,
+            &metrics,
+            &build_aborted,
             config.execution.perfect_hash_join_small_build_threshold,
             config.execution.perfect_hash_join_min_key_density,
             null_equality,
@@ -2316,6 +2488,7 @@ async fn collect_left_input(
 
             (Map::ArrayMap(array_map), batch, left_value)
         } else {
+            check_not_aborted(&build_aborted)?;
             // Estimation of memory size, required for hashtable, prior to allocation.
             // Final result can be verified using `RawTable.allocation_info()`
             let fixed_size_u32 = size_of::<JoinHashMapU32>();
@@ -2341,10 +2514,9 @@ async fn collect_left_input(
             let mut hashes_buffer = Vec::new();
             let mut offset = 0;
 
-            let batches_iter = batches.iter().rev();
-
             // Updating hashmap starting from the last batch
-            for batch in batches_iter.clone() {
+            for batch in batches.iter().rev() {
+                check_not_aborted(&build_aborted)?;
                 hashes_buffer.clear();
                 hashes_buffer.resize(batch.num_rows(), 0);
                 update_hash(
@@ -2361,10 +2533,25 @@ async fn collect_left_input(
                 offset += batch.num_rows();
             }
 
-            // Merge all batches into a single batch, so we can directly index into the arrays
-            let batch = concat_batches(&schema, batches_iter.clone())?;
+            // Merge all batches into a single batch, reserving transient copy
+            // memory and releasing `batches` immediately afterward.
+            let batch = concat_batches_tracked(
+                &schema,
+                batches,
+                batches_mem_bytes,
+                true,
+                &mut reservation,
+                &metrics,
+                &build_aborted,
+            )?;
 
-            let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
+            let left_values = evaluate_build_keys_tracked(
+                &on_left,
+                &batch,
+                &mut reservation,
+                &metrics,
+                &build_aborted,
+            )?;
 
             (Map::HashMap(hashmap), batch, left_values)
         };
@@ -2427,6 +2614,7 @@ async fn collect_left_input(
         probe_side_has_null: AtomicBool::new(false),
     };
 
+    abort_guard.disarm();
     Ok(data)
 }
 
@@ -7276,6 +7464,219 @@ mod tests {
             lit(true),
         ));
         assert!(join.with_dynamic_filter_expr(df).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_concat_batches_reserves_transient_memory() -> Result<()> {
+        // Two independent string batches (~64 KiB each = ~128 KiB total).
+        // A 160 KiB pool fits both batches + the small hash table, so `try_fold`
+        // and `JoinHashMap` allocation succeed — but `concat_batches` requires
+        // a transient second copy (~128 KiB) while `batches` is still resident
+        // and must fail cleanly with ResourcesExhausted instead of bypassing
+        // the pool.
+        let payload = "x".repeat(64);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        let make_batch = |offset: usize| {
+            let keys: Vec<String> = (offset..offset + 512)
+                .map(|i| format!("key-{i:08}"))
+                .collect();
+            let vals: Vec<&str> = vec![payload.as_str(); 512];
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(keys)),
+                    Arc::new(arrow::array::StringArray::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+        let b1 = make_batch(0);
+        let b2 = make_batch(512);
+        let two_batch_bytes = b1.get_array_memory_size() + b2.get_array_memory_size();
+        let left: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[vec![b1, b2]], Arc::clone(&schema), None)
+                .unwrap();
+        let right: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![make_batch(0)]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+
+        // Room for 1x batches + hash table, but not the transient 2x concat copy.
+        let tight_limit = two_batch_bytes + 48 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(tight_limit, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let join_exec = join(
+            Arc::clone(&left),
+            Arc::clone(&right),
+            on.clone(),
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let err = common::collect(join_exec.execute(0, task_ctx)?)
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "Resources exhausted");
+
+        // Room for 2x batches + hash table succeeds and releases the transient
+        // reservation after dropping `batches`.
+        let generous_limit = two_batch_bytes * 2 + 128 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(generous_limit, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let join_exec = join(
+            left,
+            right,
+            on,
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let out = common::collect(join_exec.execute(0, task_ctx)?).await?;
+        let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 512);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_computed_join_key_reserves_memory() -> Result<()> {
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+
+        // Single batch (so concat_batches is zero-copy), joining on a computed
+        // expression `a + b` (Int64) so `evaluate_expressions_to_arrays` must
+        // allocate a new key array.
+        let n = 4096_i64;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(Int64Array::from_iter_values(0..n)),
+            ],
+        )
+        .unwrap();
+        let batch_bytes = batch.get_array_memory_size();
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![batch.clone()]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+                .unwrap();
+        let computed_key: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new_with_schema("a", &schema)?),
+            Operator::Plus,
+            Arc::new(Column::new_with_schema("b", &schema)?),
+        ));
+        let on = vec![(Arc::clone(&computed_key), computed_key)];
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(10 * 1024 * 1024, 1.0)
+            .build_arc()?;
+        let pool = Arc::clone(&runtime.memory_pool);
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let join_exec = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let out = common::collect(join_exec.execute(0, task_ctx)?).await?;
+        assert_eq!(
+            out.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            n as usize
+        );
+        let build_mem = join_exec
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .unwrap()
+            .as_usize();
+        // `build_mem_used` must include the computed Int64 key array (32 KiB)
+        // on top of the batch + hash map.
+        let computed_key_bytes = (n as usize) * size_of::<i64>();
+        assert!(
+            build_mem >= batch_bytes + computed_key_bytes,
+            "expected build_mem_used ({build_mem}) >= batch ({batch_bytes}) + computed key ({computed_key_bytes})"
+        );
+        // `CollectLeft` retains `JoinLeftData` in `OnceAsync` until `join_exec` drops.
+        drop(join_exec);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sibling_build_abort_stops_collect_left_before_concat() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![4, 5, 6]))],
+        )
+        .unwrap();
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![b1.clone(), b2.clone()], vec![b1.clone(), b2]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let right = TestMemoryExec::try_new_exec(
+            &[vec![b1.clone()], vec![b1]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+
+        let join_exec = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        // Simulate a sibling partition having failed build collection.
+        join_exec.build_aborted.store(true, Ordering::Release);
+
+        let task_ctx = Arc::new(TaskContext::default());
+        let err = common::collect(join_exec.execute(0, task_ctx)?)
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "aborted by sibling partition");
         Ok(())
     }
 }
