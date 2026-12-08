@@ -427,16 +427,17 @@ fn build_join(
 
         // Keep only columns that actually belong to the RIGHT child, and sort by their
         // position in the right schema for deterministic order.
-        let mut right_cols_idx_and_col: Vec<(usize, Column)> = needed
+        let mut right_col_indices: Vec<usize> = needed
             .into_iter()
-            .filter_map(|c| right_schema.index_of_column(&c).ok().map(|idx| (idx, c)))
+            .filter_map(|column| right_schema.index_of_column(&column).ok())
             .collect();
 
-        right_cols_idx_and_col.sort_by_key(|(idx, _)| *idx);
+        right_col_indices.sort_unstable();
+        right_col_indices.dedup();
 
-        let right_proj_exprs: Vec<Expr> = right_cols_idx_and_col
+        let right_proj_exprs: Vec<Expr> = right_col_indices
             .into_iter()
-            .map(|(_, c)| Expr::Column(c))
+            .map(|index| Expr::Column(Column::from(right_schema.qualified_field(index))))
             .collect();
 
         let right_projected = if !right_proj_exprs.is_empty() {
@@ -596,6 +597,125 @@ mod tests {
             SubqueryAlias: __correlated_sq_2 [c:UInt32]
               Projection: sq_2.c [c:UInt32]
                 TableScan: sq_2 [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// Test for an `IN` subquery and a `NOT IN` subquery embedded in an `OR`
+    /// filter. The subquery output columns are qualified, so the needed right
+    /// side columns of each mark join are projected exactly once.
+    #[test]
+    fn in_subquery_or_not_in_subquery() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(
+                in_subquery(col("a"), test_subquery_with_name("sq_1")?)
+                    .or(not_in_subquery(col("a"), test_subquery_with_name("sq_2")?)),
+            )?
+            .project(vec![col("test.a")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a [a:UInt32]
+          Projection: test.a, test.b, test.c [a:UInt32, b:UInt32, c:UInt32]
+            Filter: __correlated_sq_1.mark OR NOT __correlated_sq_2.mark [a:UInt32, b:UInt32, c:UInt32, mark:Boolean, mark:Boolean]
+              LeftMark Join:  Filter: test.a = __correlated_sq_2.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean, mark:Boolean]
+                LeftMark Join:  Filter: test.a = __correlated_sq_1.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean]
+                  TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+                  Projection: __correlated_sq_1.c [c:UInt32]
+                    SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                      Projection: sq_1.c [c:UInt32]
+                        TableScan: sq_1 [a:UInt32, b:UInt32, c:UInt32]
+                Projection: __correlated_sq_2.c [c:UInt32]
+                  SubqueryAlias: __correlated_sq_2 [c:UInt32]
+                    Projection: sq_2.c [c:UInt32]
+                      TableScan: sq_2 [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// Test for an `IN` subquery embedded in an `OR` filter where the subquery
+    /// output column is unqualified (for example the output of a `UNION`
+    /// subquery). The join filter references the qualified `__correlated_sq_N.a`
+    /// column while the in-predicate still references the unqualified `a`
+    /// column. Both resolve to the same position in the right schema and must
+    /// be projected only once instead of twice with a duplicate output name.
+    #[test]
+    fn in_subquery_or_with_unqualified_subquery_output() -> Result<()> {
+        let union_subquery = LogicalPlanBuilder::from(test_table_scan_with_name("sq_1")?)
+            .project(vec![col("a")])?
+            .union(
+                LogicalPlanBuilder::from(test_table_scan_with_name("sq_1_2")?)
+                    .project(vec![col("a")])?
+                    .build()?,
+            )?
+            .build()?;
+
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(
+                in_subquery(col("a"), Arc::new(union_subquery))
+                    .or(not_in_subquery(col("a"), test_subquery_with_name("sq_2")?)),
+            )?
+            .project(vec![col("test.a")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a [a:UInt32]
+          Projection: test.a, test.b, test.c [a:UInt32, b:UInt32, c:UInt32]
+            Filter: __correlated_sq_1.mark OR NOT __correlated_sq_2.mark [a:UInt32, b:UInt32, c:UInt32, mark:Boolean, mark:Boolean]
+              LeftMark Join:  Filter: test.a = __correlated_sq_2.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean, mark:Boolean]
+                LeftMark Join:  Filter: test.a = __correlated_sq_1.a [a:UInt32, b:UInt32, c:UInt32, mark:Boolean]
+                  TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+                  Projection: __correlated_sq_1.a [a:UInt32]
+                    SubqueryAlias: __correlated_sq_1 [a:UInt32]
+                      Union [a:UInt32]
+                        Projection: sq_1.a [a:UInt32]
+                          TableScan: sq_1 [a:UInt32, b:UInt32, c:UInt32]
+                        Projection: sq_1_2.a [a:UInt32]
+                          TableScan: sq_1_2 [a:UInt32, b:UInt32, c:UInt32]
+                Projection: __correlated_sq_2.c [c:UInt32]
+                  SubqueryAlias: __correlated_sq_2 [c:UInt32]
+                    Projection: sq_2.c [c:UInt32]
+                      TableScan: sq_2 [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// Test for a correlated `IN` subquery embedded in an `OR` filter where
+    /// both the correlated column and the `IN` column of the subquery are
+    /// needed on the right side of the mark join
+    #[test]
+    fn correlated_in_subquery_or() -> Result<()> {
+        let sq = Arc::new(
+            LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+                .filter(out_ref_col(DataType::UInt32, "test.a").eq(col("sq.a")))?
+                .project(vec![col("sq.b")])?
+                .build()?,
+        );
+
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(in_subquery(col("a"), sq).or(col("test.c").gt(lit(10_u32))))?
+            .project(vec![col("test.a")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a [a:UInt32]
+          Projection: test.a, test.b, test.c [a:UInt32, b:UInt32, c:UInt32]
+            Filter: __correlated_sq_1.mark OR test.c > UInt32(10) [a:UInt32, b:UInt32, c:UInt32, mark:Boolean]
+              LeftMark Join:  Filter: test.a = __correlated_sq_1.b AND test.a = __correlated_sq_1.a [a:UInt32, b:UInt32, c:UInt32, mark:Boolean]
+                TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+                Projection: __correlated_sq_1.b, __correlated_sq_1.a [b:UInt32, a:UInt32]
+                  SubqueryAlias: __correlated_sq_1 [b:UInt32, a:UInt32]
+                    Projection: sq.b, sq.a [b:UInt32, a:UInt32]
+                      TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }
