@@ -3931,6 +3931,7 @@ impl Display for OutputFormat {
 mod tests {
     #[cfg(feature = "parquet")]
     use crate::assert_contains;
+    #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
     use crate::config::{
         ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ExtensionOptions,
