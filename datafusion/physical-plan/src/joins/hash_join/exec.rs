@@ -69,9 +69,9 @@ use crate::{
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 
-use arrow::array::{ArrayRef, BooleanBufferBuilder};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanBufferBuilder};
 use arrow::compute::concat_batches;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Field, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use arrow::util::bit_util;
 use arrow_schema::{DataType, Schema};
@@ -91,6 +91,7 @@ use datafusion_physical_expr::equivalence::{
 };
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
@@ -107,13 +108,253 @@ pub(crate) const HASH_JOIN_SEED: SeededRandomState =
 
 const ARRAY_MAP_CREATED_COUNT_METRIC_NAME: &str = "array_map_created_count";
 
+/// Estimate the *newly allocated* bytes that `concat_batches(schema, batches)`
+/// will allocate before the input `batches` can be dropped.
+///
+/// Counts each output column independently so aliased columns (which share one
+/// buffer in the inputs but are copied separately by `concat_batches`) reserve
+/// every output copy, while `Utf8View`/`BinaryView` columns reserve only the
+/// copied 16-byte view slots because `concat` clones out-of-line data-buffer
+/// handles without duplicating payloads.
+fn estimate_concat_alloc_bytes(schema: &SchemaRef, batches: &[RecordBatch]) -> usize {
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total_rows == 0 {
+        return 0;
+    }
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(col_idx, field)| {
+            let has_nulls = batches.iter().any(|b| b.column(col_idx).null_count() > 0);
+            let null_bytes = if has_nulls {
+                bit_util::ceil(total_rows, 8)
+            } else {
+                0
+            };
+            let data_bytes = match field.data_type() {
+                dt if dt.primitive_width().is_some() => {
+                    total_rows.saturating_mul(dt.primitive_width().unwrap())
+                }
+                DataType::Utf8View | DataType::BinaryView => {
+                    total_rows.saturating_mul(size_of::<u128>())
+                }
+                DataType::Utf8 => {
+                    let value_bytes: usize = batches
+                        .iter()
+                        .filter_map(|b| b.column(col_idx).as_string_opt::<i32>())
+                        .map(|a| {
+                            let offsets = a.value_offsets();
+                            usize::try_from(offsets[a.len()] - offsets[0]).unwrap_or(0)
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    value_bytes.saturating_add(
+                        total_rows
+                            .saturating_add(1)
+                            .saturating_mul(size_of::<i32>()),
+                    )
+                }
+                DataType::LargeUtf8 => {
+                    let value_bytes: usize = batches
+                        .iter()
+                        .filter_map(|b| b.column(col_idx).as_string_opt::<i64>())
+                        .map(|a| {
+                            let offsets = a.value_offsets();
+                            usize::try_from(offsets[a.len()] - offsets[0]).unwrap_or(0)
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    value_bytes.saturating_add(
+                        total_rows
+                            .saturating_add(1)
+                            .saturating_mul(size_of::<i64>()),
+                    )
+                }
+                DataType::Binary => {
+                    let value_bytes: usize = batches
+                        .iter()
+                        .filter_map(|b| b.column(col_idx).as_binary_opt::<i32>())
+                        .map(|a| {
+                            let offsets = a.value_offsets();
+                            usize::try_from(offsets[a.len()] - offsets[0]).unwrap_or(0)
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    value_bytes.saturating_add(
+                        total_rows
+                            .saturating_add(1)
+                            .saturating_mul(size_of::<i32>()),
+                    )
+                }
+                DataType::LargeBinary => {
+                    let value_bytes: usize = batches
+                        .iter()
+                        .filter_map(|b| b.column(col_idx).as_binary_opt::<i64>())
+                        .map(|a| {
+                            let offsets = a.value_offsets();
+                            usize::try_from(offsets[a.len()] - offsets[0]).unwrap_or(0)
+                        })
+                        .fold(0usize, usize::saturating_add);
+                    value_bytes.saturating_add(
+                        total_rows
+                            .saturating_add(1)
+                            .saturating_mul(size_of::<i64>()),
+                    )
+                }
+                DataType::Boolean => bit_util::ceil(total_rows, 8),
+                DataType::FixedSizeBinary(w) => {
+                    total_rows.saturating_mul(usize::try_from(*w).unwrap_or(0))
+                }
+                _ => batches
+                    .iter()
+                    .map(|b| b.column(col_idx).get_array_memory_size())
+                    .fold(0usize, usize::saturating_add),
+            };
+            data_bytes.saturating_add(null_bytes)
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Consolidate `batches` into one `RecordBatch` while reserving the transient
+/// copy in `reservation` before calling `concat_batches`, then immediately
+/// dropping `batches` and reconciling `reservation` in one step to the unique
+/// buffer footprint of the consolidated batch.
+fn concat_batches_tracked(
+    schema: &SchemaRef,
+    mut batches: Vec<RecordBatch>,
+    batches_mem_bytes: usize,
+    reverse: bool,
+    reservation: &mut MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
+) -> Result<RecordBatch> {
+    if batches.is_empty() {
+        return Ok(RecordBatch::new_empty(Arc::clone(schema)));
+    }
+    if batches.len() == 1 {
+        // Reversing a single batch is a no-op; move it out without copying.
+        return Ok(batches.pop().unwrap());
+    }
+    let base_reserved = reservation.size().saturating_sub(batches_mem_bytes);
+    let copy_estimate = estimate_concat_alloc_bytes(schema, &batches);
+    reservation.try_grow(copy_estimate)?;
+    let batch = if reverse {
+        concat_batches(schema, batches.iter().rev())?
+    } else {
+        concat_batches(schema, &batches)?
+    };
+    drop(batches);
+    let mut counter = RecordBatchMemoryCounter::new();
+    let actual_bytes = counter.count_batch(&batch);
+    // Record the exact peak while both inputs and consolidated batch were live.
+    metrics.build_mem_used.set_max(
+        base_reserved
+            .saturating_add(batches_mem_bytes)
+            .saturating_add(actual_bytes),
+    );
+    reservation.try_resize(base_reserved.saturating_add(actual_bytes))?;
+    metrics.build_mem_used.set_max(reservation.size());
+    Ok(batch)
+}
+
+/// Best-effort pre-allocation estimate for evaluating one non-`Column`
+/// computed join key expression against `batch`.
+///
+/// Uses the larger of the referenced input columns' memory and any fixed-width
+/// output buffer size (covering constant/literal expressions that reference no
+/// input columns). Variable-width UDFs whose output dwarfs their inputs (e.g.
+/// `repeat`) are reconciled immediately after evaluation.
+fn estimate_computed_key_bytes(
+    expr: &PhysicalExprRef,
+    batch: &RecordBatch,
+) -> Result<usize> {
+    let input_bytes: usize = collect_columns(expr)
+        .into_iter()
+        .filter_map(|col| batch.columns().get(col.index()))
+        .map(|arr| arr.get_array_memory_size())
+        .fold(0usize, usize::saturating_add);
+    let rows = batch.num_rows();
+    let fixed_output_bytes = match expr.data_type(batch.schema_ref())? {
+        dt if dt.primitive_width().is_some() => {
+            rows.saturating_mul(dt.primitive_width().unwrap())
+        }
+        DataType::Utf8View | DataType::BinaryView => {
+            rows.saturating_mul(size_of::<u128>())
+        }
+        DataType::Boolean => bit_util::ceil(rows, 8),
+        DataType::FixedSizeBinary(w) => {
+            rows.saturating_mul(usize::try_from(w).unwrap_or(0))
+        }
+        _ => 0,
+    };
+    Ok(input_bytes.max(fixed_output_bytes))
+}
+
+/// Evaluate `on_left` against the consolidated build `batch`, reserving memory
+/// in `reservation` for any non-`Column` computed key expressions (such as
+/// `concat(...)`) before allocating them. Plain `Column` keys share buffers
+/// already reserved in `batch` and incur zero additional reservation.
+fn evaluate_build_keys_tracked(
+    on_left: &[PhysicalExprRef],
+    batch: &RecordBatch,
+    reservation: &mut MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
+) -> Result<Vec<ArrayRef>> {
+    let computed_mask: Vec<bool> = on_left
+        .iter()
+        .map(|expr| expr.downcast_ref::<Column>().is_none())
+        .collect();
+    if batch.num_rows() == 0 || !computed_mask.iter().any(|&c| c) {
+        return evaluate_expressions_to_arrays(on_left, batch);
+    }
+    let base_reserved = reservation.size();
+    let mut estimated_bytes = 0usize;
+    for (expr, &is_computed) in on_left.iter().zip(&computed_mask) {
+        if is_computed {
+            estimated_bytes =
+                estimated_bytes.saturating_add(estimate_computed_key_bytes(expr, batch)?);
+        }
+    }
+    reservation.try_grow(estimated_bytes)?;
+    let left_values = evaluate_expressions_to_arrays(on_left, batch)?;
+
+    // Count only unique buffers not already shared with `batch`.
+    let mut counter = RecordBatchMemoryCounter::new();
+    counter.count_batch(batch);
+    let computed_cols: Vec<ArrayRef> = left_values
+        .iter()
+        .zip(&computed_mask)
+        .filter(|(_, is_computed)| **is_computed)
+        .map(|(arr, _)| Arc::clone(arr))
+        .collect();
+    let computed_fields: Vec<Field> = computed_cols
+        .iter()
+        .enumerate()
+        .map(|(i, arr)| Field::new(format!("k{i}"), arr.data_type().clone(), true))
+        .collect();
+    let actual_bytes =
+        RecordBatch::try_new(Arc::new(Schema::new(computed_fields)), computed_cols)
+            .map(|kb| counter.count_batch(&kb))
+            .unwrap_or_else(|_| {
+                left_values
+                    .iter()
+                    .zip(&computed_mask)
+                    .filter(|(_, is_computed)| **is_computed)
+                    .map(|(arr, _)| arr.get_array_memory_size())
+                    .fold(0usize, usize::saturating_add)
+            });
+
+    reservation.try_resize(base_reserved.saturating_add(actual_bytes))?;
+    metrics.build_mem_used.set_max(reservation.size());
+    Ok(left_values)
+}
+
 #[expect(clippy::too_many_arguments)]
 fn try_create_array_map(
     bounds: &Option<PartitionBounds>,
     schema: &SchemaRef,
-    batches: &[RecordBatch],
+    batches: &mut Vec<RecordBatch>,
+    batches_mem_bytes: usize,
     on_left: &[PhysicalExprRef],
     reservation: &mut MemoryReservation,
+    metrics: &BuildProbeJoinMetrics,
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
@@ -179,13 +420,27 @@ fn try_create_array_map(
         return Ok(None);
     }
 
+    let owned_batches = std::mem::take(batches);
+    let batch = concat_batches_tracked(
+        schema,
+        owned_batches,
+        batches_mem_bytes,
+        false,
+        reservation,
+        metrics,
+    )?;
+    let left_values = evaluate_build_keys_tracked(on_left, &batch, reservation, metrics)?;
+
+    // Reserve for the ArrayMap only after `concat_batches_tracked` has dropped
+    // the input batches so peak reservation is `max(2B, B + M)` rather than
+    // `2B + M`, then reconcile down to the actual map size (unique keys do not
+    // allocate the duplicate `next` chain).
+    let base_before_map = reservation.size();
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
     reservation.try_grow(mem_size)?;
-
-    let batch = concat_batches(schema, batches)?;
-    let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
-
     let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
+    reservation.try_resize(base_before_map.saturating_add(array_map.size()))?;
+    metrics.build_mem_used.set_max(reservation.size());
 
     Ok(Some((array_map, batch, left_values)))
 }
@@ -2148,6 +2403,7 @@ impl CollectLeftAccumulator {
 /// State for collecting the build-side data during hash join
 struct BuildSideState {
     batches: Vec<RecordBatch>,
+    batches_mem_bytes: usize,
     num_rows: usize,
     metrics: BuildProbeJoinMetrics,
     reservation: MemoryReservation,
@@ -2169,6 +2425,7 @@ impl BuildSideState {
     ) -> Result<Self> {
         Ok(Self {
             batches: Vec::new(),
+            batches_mem_bytes: 0,
             num_rows: 0,
             metrics,
             reservation,
@@ -2266,8 +2523,12 @@ async fn collect_left_input(
             let batch_size = state.memory_counter.count_batch(&batch);
             // Reserve memory for incoming batch
             state.reservation.try_grow(batch_size)?;
+            state.batches_mem_bytes += batch_size;
             // Update metrics
-            state.metrics.build_mem_used.add(batch_size);
+            state
+                .metrics
+                .build_mem_used
+                .set_max(state.reservation.size());
             state.metrics.build_input_batches.add(1);
             state.metrics.build_input_rows.add(batch.num_rows());
             // Update row count
@@ -2280,7 +2541,8 @@ async fn collect_left_input(
 
     // Extract fields from state
     let BuildSideState {
-        batches,
+        mut batches,
+        batches_mem_bytes,
         num_rows,
         metrics,
         mut reservation,
@@ -2300,80 +2562,94 @@ async fn collect_left_input(
         _ => None,
     };
 
-    let (join_hash_map, batch, left_values) =
-        if let Some((array_map, batch, left_value)) = try_create_array_map(
-            &bounds,
-            &schema,
-            &batches,
-            &on_left,
-            &mut reservation,
-            config.execution.perfect_hash_join_small_build_threshold,
-            config.execution.perfect_hash_join_min_key_density,
-            null_equality,
-        )? {
-            array_map_created_count.add(1);
-            metrics.build_mem_used.add(array_map.size());
+    let (join_hash_map, batch, left_values) = if let Some((
+        array_map,
+        batch,
+        left_value,
+    )) = try_create_array_map(
+        &bounds,
+        &schema,
+        &mut batches,
+        batches_mem_bytes,
+        &on_left,
+        &mut reservation,
+        &metrics,
+        config.execution.perfect_hash_join_small_build_threshold,
+        config.execution.perfect_hash_join_min_key_density,
+        null_equality,
+    )? {
+        array_map_created_count.add(1);
 
-            (Map::ArrayMap(array_map), batch, left_value)
+        (Map::ArrayMap(array_map), batch, left_value)
+    } else {
+        // Estimation of memory size, required for hashtable, prior to allocation.
+        // Final result can be verified using `RawTable.allocation_info()`
+        let fixed_size_u32 = size_of::<JoinHashMapU32>();
+        let fixed_size_u64 = size_of::<JoinHashMapU64>();
+
+        // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
+        // `u64` indice variant. Include the `next` chain vector allocated by `with_capacity`.
+        // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
+        let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > u32::MAX as usize {
+            let estimated_hashtable_size =
+                estimate_memory_size::<(u64, u64)>(num_rows, fixed_size_u64)?
+                    .saturating_add(num_rows.saturating_mul(size_of::<u64>()));
+            reservation.try_grow(estimated_hashtable_size)?;
+            metrics.build_mem_used.set_max(reservation.size());
+            Box::new(JoinHashMapU64::with_capacity(num_rows))
         } else {
-            // Estimation of memory size, required for hashtable, prior to allocation.
-            // Final result can be verified using `RawTable.allocation_info()`
-            let fixed_size_u32 = size_of::<JoinHashMapU32>();
-            let fixed_size_u64 = size_of::<JoinHashMapU64>();
-
-            // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
-            // `u64` indice variant
-            // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-            let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > u32::MAX as usize {
-                let estimated_hashtable_size =
-                    estimate_memory_size::<(u64, u64)>(num_rows, fixed_size_u64)?;
-                reservation.try_grow(estimated_hashtable_size)?;
-                metrics.build_mem_used.add(estimated_hashtable_size);
-                Box::new(JoinHashMapU64::with_capacity(num_rows))
-            } else {
-                let estimated_hashtable_size =
-                    estimate_memory_size::<(u32, u64)>(num_rows, fixed_size_u32)?;
-                reservation.try_grow(estimated_hashtable_size)?;
-                metrics.build_mem_used.add(estimated_hashtable_size);
-                Box::new(JoinHashMapU32::with_capacity(num_rows))
-            };
-
-            let mut hashes_buffer = Vec::new();
-            let mut offset = 0;
-
-            let batches_iter = batches.iter().rev();
-
-            // Updating hashmap starting from the last batch
-            for batch in batches_iter.clone() {
-                hashes_buffer.clear();
-                hashes_buffer.resize(batch.num_rows(), 0);
-                update_hash(
-                    &on_left,
-                    batch,
-                    &mut *hashmap,
-                    offset,
-                    &random_state,
-                    &mut hashes_buffer,
-                    0,
-                    true,
-                    null_equality,
-                )?;
-                offset += batch.num_rows();
-            }
-
-            // Merge all batches into a single batch, so we can directly index into the arrays
-            let batch = concat_batches(&schema, batches_iter.clone())?;
-
-            let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
-
-            (Map::HashMap(hashmap), batch, left_values)
+            let estimated_hashtable_size =
+                estimate_memory_size::<(u32, u64)>(num_rows, fixed_size_u32)?
+                    .saturating_add(num_rows.saturating_mul(size_of::<u32>()));
+            reservation.try_grow(estimated_hashtable_size)?;
+            metrics.build_mem_used.set_max(reservation.size());
+            Box::new(JoinHashMapU32::with_capacity(num_rows))
         };
+
+        let mut hashes_buffer = Vec::new();
+        let mut offset = 0;
+
+        // Updating hashmap starting from the last batch
+        for batch in batches.iter().rev() {
+            hashes_buffer.clear();
+            hashes_buffer.resize(batch.num_rows(), 0);
+            update_hash(
+                &on_left,
+                batch,
+                &mut *hashmap,
+                offset,
+                &random_state,
+                &mut hashes_buffer,
+                0,
+                true,
+                null_equality,
+            )?;
+            offset += batch.num_rows();
+        }
+        drop(hashes_buffer);
+
+        // Merge all batches into a single batch, reserving transient copy
+        // memory and releasing `batches` immediately afterward.
+        let batch = concat_batches_tracked(
+            &schema,
+            batches,
+            batches_mem_bytes,
+            true,
+            &mut reservation,
+            &metrics,
+        )?;
+
+        let left_values =
+            evaluate_build_keys_tracked(&on_left, &batch, &mut reservation, &metrics)?;
+
+        (Map::HashMap(hashmap), batch, left_values)
+    };
 
     // Reserve additional memory for visited indices bitmap and create shared builder
     let visited_indices_bitmap = if with_visited_indices_bitmap {
         let bitmap_size = bit_util::ceil(batch.num_rows(), 8);
         reservation.try_grow(bitmap_size)?;
-        metrics.build_mem_used.add(bitmap_size);
+        metrics.build_mem_used.set_max(reservation.size());
 
         let mut bitmap_buffer = BooleanBufferBuilder::new(batch.num_rows());
         bitmap_buffer.append_n(num_rows, false);
@@ -7276,6 +7552,469 @@ mod tests {
             lit(true),
         ));
         assert!(join.with_dynamic_filter_expr(df).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_concat_batches_reserves_transient_memory() -> Result<()> {
+        // Two independent string batches (~64 KiB each = ~128 KiB total).
+        // A 160 KiB pool fits both batches + the small hash table, so `try_fold`
+        // and `JoinHashMap` allocation succeed — but `concat_batches` requires
+        // a transient second copy (~128 KiB) while `batches` is still resident
+        // and must fail cleanly with ResourcesExhausted instead of bypassing
+        // the pool.
+        let payload = "x".repeat(64);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("v", DataType::Utf8, false),
+        ]));
+        let make_batch = |offset: usize| {
+            let keys: Vec<String> = (offset..offset + 512)
+                .map(|i| format!("key-{i:08}"))
+                .collect();
+            let vals: Vec<&str> = vec![payload.as_str(); 512];
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(keys)),
+                    Arc::new(arrow::array::StringArray::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+        let b1 = make_batch(0);
+        let b2 = make_batch(512);
+        let two_batch_bytes = b1.get_array_memory_size() + b2.get_array_memory_size();
+        let left: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[vec![b1, b2]], Arc::clone(&schema), None)
+                .unwrap();
+        let right: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![make_batch(0)]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+
+        // Room for 1x batches + hash table, but not the transient 2x concat copy.
+        let tight_limit = two_batch_bytes + 48 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(tight_limit, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let join_exec = join(
+            Arc::clone(&left),
+            Arc::clone(&right),
+            on.clone(),
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let err = common::collect(join_exec.execute(0, task_ctx)?)
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "Resources exhausted");
+
+        // Room for 2x batches + hash table succeeds and releases the transient
+        // reservation after dropping `batches`.
+        let generous_limit = two_batch_bytes * 2 + 128 * 1024;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(generous_limit, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let join_exec = join(
+            left,
+            right,
+            on,
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let out = common::collect(join_exec.execute(0, task_ctx)?).await?;
+        let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 512);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_computed_join_key_reserves_memory() -> Result<()> {
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::BinaryExpr;
+
+        // Single batch (so concat_batches is zero-copy), joining on a computed
+        // expression `a + b` (Int64) so `evaluate_expressions_to_arrays` must
+        // allocate a new key array.
+        let n = 4096_i64;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(Int64Array::from_iter_values(0..n)),
+            ],
+        )
+        .unwrap();
+        let batch_bytes = batch.get_array_memory_size();
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![batch.clone()]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+                .unwrap();
+        let computed_key: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new_with_schema("a", &schema)?),
+            Operator::Plus,
+            Arc::new(Column::new_with_schema("b", &schema)?),
+        ));
+        let on = vec![(Arc::clone(&computed_key), computed_key)];
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(10 * 1024 * 1024, 1.0)
+            .build_arc()?;
+        let pool = Arc::clone(&runtime.memory_pool);
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let join_exec = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let out = common::collect(join_exec.execute(0, task_ctx)?).await?;
+        assert_eq!(
+            out.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            n as usize
+        );
+        let build_mem = join_exec
+            .metrics()
+            .unwrap()
+            .sum_by_name("build_mem_used")
+            .unwrap()
+            .as_usize();
+        // `build_mem_used` must include the computed Int64 key array (32 KiB)
+        // on top of the batch + hash map.
+        let computed_key_bytes = (n as usize) * size_of::<i64>();
+        assert!(
+            build_mem >= batch_bytes + computed_key_bytes,
+            "expected build_mem_used ({build_mem}) >= batch ({batch_bytes}) + computed key ({computed_key_bytes})"
+        );
+        // `CollectLeft` retains `JoinLeftData` in `OnceAsync` until `join_exec` drops.
+        drop(join_exec);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_concat_utf8view_slices_does_not_overcharge_shared_buffer()
+    -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        // Build one 2 MiB `StringViewArray` (4,096 rows x 512 B) and split it
+        // into 16 slices of 256 rows all sharing the same underlying payload
+        // buffer. `concat_batches` copies only the 16-byte views (~64 KiB) and
+        // clones 16 handles to the same payload; accounting must count that
+        // shared payload once, not 16x (~32 MiB).
+        let total_rows = 4096usize;
+        let payload = "x".repeat(512);
+        let full_keys = Int64Array::from_iter_values(0..total_rows as i64);
+        let full_views =
+            StringViewArray::from_iter_values((0..total_rows).map(|_| payload.as_str()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let full_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(full_keys), Arc::new(full_views)],
+        )
+        .unwrap();
+        let slice_len = total_rows / 16;
+        let slices: Vec<RecordBatch> = (0..16)
+            .map(|i| full_batch.slice(i * slice_len, slice_len))
+            .collect();
+
+        let left =
+            TestMemoryExec::try_new_exec(&[slices], Arc::clone(&schema), None).unwrap();
+        let right = TestMemoryExec::try_new_exec(
+            &[vec![full_batch.slice(0, 16)]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+
+        // 6 MiB pool easily fits the 2 MiB shared payload + hash map + copied
+        // views, whereas counting the shared buffer 16x (~32 MiB) would OOM.
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(6 * 1024 * 1024, 1.0)
+            .build_arc()?;
+        let pool = Arc::clone(&runtime.memory_pool);
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let join_exec = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let out = common::collect(join_exec.execute(0, task_ctx)?).await?;
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 16);
+        drop(join_exec);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_concat_aliased_columns_reserves_independent_copies()
+    -> Result<()> {
+        // Two batches where `x` and `y` alias the same 512 KiB Int64 array in
+        // each batch. `RecordBatchMemoryCounter` counts 1 MiB of unique input
+        // buffers across the two batches, but `concat_batches` allocates 1 MiB
+        // for `x` AND 1 MiB for `y` (2 MiB total) before inputs can be dropped.
+        let rows_per_batch = 65_536_i64; // 512 KiB per Int64 column
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]));
+        let make_batch = |start: i64| {
+            let shared: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                start..(start + rows_per_batch),
+            ));
+            // Use sparse keys so HashMap is chosen (not ArrayMap).
+            let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (start..(start + rows_per_batch)).map(|v| v * 1_000_000),
+            ));
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![keys, Arc::clone(&shared), shared],
+            )
+            .unwrap()
+        };
+        let b1 = make_batch(0);
+        let b2 = make_batch(rows_per_batch);
+        let mut counter = RecordBatchMemoryCounter::new();
+        let unique_input_bytes = counter.count_batch(&b1) + counter.count_batch(&b2);
+        let copy_estimate =
+            estimate_concat_alloc_bytes(&schema, &[b1.clone(), b2.clone()]);
+        // Concat allocates 3 independent 1 MiB columns (`k`, `x`, `y` = 3 MiB),
+        // strictly more than the 2 MiB unique input buffers (`k` + shared `x`/`y`).
+        assert!(
+            copy_estimate > unique_input_bytes,
+            "expected copy estimate ({copy_estimate}) > unique input ({unique_input_bytes})"
+        );
+
+        let right_batch = make_batch(0).slice(0, 16);
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+
+        // Limit just below unique_input + hash_map (~3 MiB) + 3 MiB copy, but
+        // above unique_input + hash_map + 2 MiB (what an under-reserving
+        // unique-buffer estimate would have asked for).
+        let hash_map_est = estimate_memory_size::<(u32, u64)>(
+            (rows_per_batch * 2) as usize,
+            size_of::<JoinHashMapU32>(),
+        )?
+        .saturating_add((rows_per_batch * 2) as usize * size_of::<u32>());
+        let tight_limit =
+            unique_input_bytes + hash_map_est + unique_input_bytes + 64 * 1024;
+        assert!(
+            tight_limit < unique_input_bytes + hash_map_est + copy_estimate,
+            "tight limit ({tight_limit}) must sit between unique estimate and true 3-column copy"
+        );
+
+        let left_tight = TestMemoryExec::try_new_exec(
+            &[vec![b1.clone(), b2.clone()]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let right_tight = TestMemoryExec::try_new_exec(
+            &[vec![right_batch.clone()]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let runtime_tight = RuntimeEnvBuilder::new()
+            .with_memory_limit(tight_limit, 1.0)
+            .build_arc()?;
+        let pool_tight = Arc::clone(&runtime_tight.memory_pool);
+        let ctx_tight = Arc::new(TaskContext::default().with_runtime(runtime_tight));
+        let join_tight = HashJoinExec::try_new(
+            left_tight,
+            right_tight,
+            on.clone(),
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let err = common::collect(join_tight.execute(0, ctx_tight)?)
+            .await
+            .unwrap_err();
+        assert_contains!(err.to_string(), "Resources exhausted");
+        drop(join_tight);
+        assert_eq!(pool_tight.reserved(), 0);
+
+        // Generous pool accommodating the 3-column copy succeeds.
+        let generous_limit =
+            unique_input_bytes + hash_map_est + copy_estimate + 512 * 1024;
+        let left_ok =
+            TestMemoryExec::try_new_exec(&[vec![b1, b2]], Arc::clone(&schema), None)
+                .unwrap();
+        let right_ok =
+            TestMemoryExec::try_new_exec(&[vec![right_batch]], Arc::clone(&schema), None)
+                .unwrap();
+        let runtime_ok = RuntimeEnvBuilder::new()
+            .with_memory_limit(generous_limit, 1.0)
+            .build_arc()?;
+        let pool_ok = Arc::clone(&runtime_ok.memory_pool);
+        let ctx_ok = Arc::new(TaskContext::default().with_runtime(runtime_ok));
+        let join_ok = HashJoinExec::try_new(
+            left_ok,
+            right_ok,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let out = common::collect(join_ok.execute(0, ctx_ok)?).await?;
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 16);
+        drop(join_ok);
+        assert_eq!(pool_ok.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_array_map_reserves_after_concat_not_simultaneously()
+    -> Result<()> {
+        // Dense unique integer keys 0..262_144 across 2 batches (each 1 MiB
+        // for `k` + 1 MiB for `v` => B = 4 MiB total).
+        // `ArrayMap::estimate_memory_size` is M = ~2 MiB (`data` + `next`).
+        // True peak is max(2B, B + M) = 8 MiB; reserving M before concat would
+        // require 2B + M = 10 MiB. A 9 MiB pool must succeed and use ArrayMap.
+        let rows_per_batch = 131_072_i64;
+        let total_rows = (rows_per_batch * 2) as usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let make_batch = |start: i64| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        start..(start + rows_per_batch),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(
+                        start..(start + rows_per_batch),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let b1 = make_batch(0);
+        let b2 = make_batch(rows_per_batch);
+        let batch_bytes = b1.get_array_memory_size() + b2.get_array_memory_size();
+        let map_est =
+            ArrayMap::estimate_memory_size(0, (total_rows - 1) as u64, total_rows);
+        // Pool sits strictly between max(2B, B + M) and 2B + M.
+        let true_peak = (2 * batch_bytes).max(batch_bytes + map_est);
+        let simultaneous_peak = 2 * batch_bytes + map_est;
+        let limit = true_peak + (simultaneous_peak - true_peak) / 2;
+        assert!(limit > true_peak && limit < simultaneous_peak);
+
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![b1.clone(), b2]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let right = TestMemoryExec::try_new_exec(
+            &[vec![b1.slice(0, 16)]],
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+            Arc::new(Column::new_with_schema("k", &schema)?) as _,
+        )];
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(limit, 1.0)
+            .build_arc()?;
+        let pool = Arc::clone(&runtime.memory_pool);
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        let join_exec = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let out = common::collect(join_exec.execute(0, task_ctx)?).await?;
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 16);
+        let array_map_count = join_exec
+            .metrics()
+            .unwrap()
+            .sum_by_name(ARRAY_MAP_CREATED_COUNT_METRIC_NAME)
+            .unwrap()
+            .as_usize();
+        assert_eq!(array_map_count, 1);
+        drop(join_exec);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_left_computed_literal_key_reserves_memory() -> Result<()> {
+        // Constant Int64 join key references zero input columns, so the
+        // pre-allocation estimate must use the fixed-width output size.
+        let n = 4096_i64;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..n))],
+        )
+        .unwrap();
+        let lit_key = lit(42_i64);
+        assert_eq!(
+            estimate_computed_key_bytes(&lit_key, &batch)?,
+            (n as usize) * size_of::<i64>()
+        );
         Ok(())
     }
 }
