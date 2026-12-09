@@ -50,12 +50,14 @@ use crate::joins::utils::{
     swap_join_projection, update_hash,
 };
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
+use crate::metrics::SpillMetrics;
 use crate::metrics::{Count, MetricBuilder, MetricCategory};
 use crate::projection::{
     EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
     try_pushdown_through_join_with_column_indices,
 };
 use crate::repartition::REPARTITION_RANDOM_STATE;
+use crate::spill::SpillManager;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{
     ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
@@ -1892,13 +1894,33 @@ impl ExecutionPlan for HashJoinExec {
             let right_res = MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
                 .register(context.memory_pool());
 
+            // Spill manager used to retain a sampled batch that does not fit
+            // its side's reservation (for example, an oversized crossing probe
+            // batch) and to replay such spilled batches on demand. Both sides
+            // share one `SpillMetrics` registration and the session's spill
+            // compression setting.
+            let spill_metrics = SpillMetrics::new(&self.metrics, partition);
+            let spill_compression = context.session_config().spill_compression();
+            let left_spill = SpillManager::new(
+                context.runtime_env(),
+                spill_metrics.clone(),
+                left_stream.schema(),
+            )
+            .with_compression_type(spill_compression);
+            let right_spill = SpillManager::new(
+                context.runtime_env(),
+                spill_metrics,
+                right_stream.schema(),
+            )
+            .with_compression_type(spill_compression);
+
             let rx = ticket.subscribe();
             let adaptive_state = AdaptiveState {
                 h: ticket,
                 rx,
                 left: left_stream,
-                lb: SideBuf::new(left_res),
-                rb: SideBuf::new(right_res),
+                lb: SideBuf::new(left_res, left_spill),
+                rb: SideBuf::new(right_res, right_spill),
                 wait: None,
                 on_left,
                 build_args: DeferredBuildArgs {

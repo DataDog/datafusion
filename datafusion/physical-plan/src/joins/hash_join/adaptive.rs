@@ -23,19 +23,38 @@
 //!
 //! Sampling limits are asymmetric by design. The planned build (left) side is
 //! capped by the configured byte threshold plus internal batch and row guards
-//! (never the per-row hash-entry estimate); finishing within all of these
-//! limits keeps the planned build side and preserves its dynamic-filter
-//! pushdown. Crossing any limit discharges the dynamic filter to `true`
-//! before the planned probe (right) side is sampled, whose swap eligibility
-//! uses a tighter budget that also charges an internal per-row hash-table
-//! entry estimate (see [`MAX_ADAPTIVE_PROBE_BYTES`] and
-//! [`ADAPTIVE_PROBE_HASH_ENTRY_BYTES`]). These guards reject low-benefit
+//! (never the per-row hash-entry estimate). Crossing the byte threshold
+//! discharges the dynamic filter to `true` and samples the planned probe
+//! (right) side, whose swap eligibility uses a tighter budget that also charges
+//! an internal per-row hash-table entry estimate (see [`MAX_ADAPTIVE_PROBE_BYTES`]
+//! and [`ADAPTIVE_PROBE_HASH_ENTRY_BYTES`]). These guards reject low-benefit
 //! swaps, such as marginal near ties and large narrow-key probe sides whose
 //! memory savings are negligible.
+//!
+//! When only an internal batch- or row-count guard trips while the planned
+//! build side's retained bytes stay within the byte threshold, the coordinator
+//! keeps the planned build side immediately (`KeepLeft(LeftGuardReached)`) and
+//! never polls the probe side: a count guard is not evidence that the probe
+//! side is smaller, and left EOF was never observed.
+//!
+//! Retention of sampled batches is independent of the sampling decision:
+//! whether a batch counts toward a decision only depends on the coordinator
+//! phase and budget, while every retained batch goes through the same
+//! reserved-or-single-batch-spilled path (see [`SideBuf`]). A batch that crosses
+//! the probe budget, or that returns from an in-flight poll after its side's
+//! sampling phase ended, is excluded from decision totals and sampled-byte
+//! metrics but is still retained for exact replay. Ordinary in-phase
+//! sampled-prefix admission is strictly reserved: such batches count toward
+//! decision totals before their retention is attempted, so spilling them
+//! (which never commits their buffer addresses) would let repeated zero-copy
+//! slices of one allocation inflate decision bytes; only a crossing batch or
+//! a late post-phase-change batch may spill.
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -44,11 +63,15 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::instant::Instant;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{DataFusionError, JoinSide, Result};
+use datafusion_common::{
+    DataFusionError, JoinSide, Result, exec_datafusion_err, internal_datafusion_err,
+};
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::spill_file::SpillFile;
 use datafusion_physical_expr::PhysicalExprRef;
 use futures::future::BoxFuture;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, ready};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -56,6 +79,7 @@ use crate::joins::hash_join::shared_bounds::SharedBuildAccumulator;
 use crate::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricValue, Time,
 };
+use crate::spill::SpillManager;
 use crate::stream::EmptyRecordBatchStream;
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 
@@ -103,10 +127,30 @@ pub(super) enum Decision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reason {
     LeftSmall,
+    /// Only the internal left batch- or row-count guard tripped while the
+    /// left retained bytes stayed within the configured byte threshold. Left
+    /// EOF was never observed, so this is not evidence that the planned probe
+    /// side is smaller; the planned build side and its live dynamic filter are
+    /// kept without sampling the probe side.
+    LeftGuardReached,
     RightCrossed,
     RightError,
     Abandoned,
     Duplicate,
+}
+
+/// Why admitting one more planned build (left) batch would cross its sampling
+/// limits, if any. Byte overflow takes precedence over the internal batch- and
+/// row-count guards so a genuinely large build side still samples the probe
+/// side and may swap; a count-only crossing is not evidence that the probe
+/// side is smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftOverflow {
+    /// Retained sampled buffer bytes exceeded the configured byte threshold.
+    Bytes,
+    /// Only the internal batch- or row-count guard tripped while retained
+    /// bytes stayed within the byte threshold.
+    CountGuard,
 }
 
 /// Result of claiming a partition slot on [`AdaptiveBuildCoordinator`].
@@ -124,6 +168,7 @@ pub(super) enum Claim {
 struct DecisionReasonMetrics {
     swap_right: Count,
     left_small: Count,
+    left_guard_reached: Count,
     right_crossed: Count,
     right_error: Count,
     abandoned: Count,
@@ -136,6 +181,7 @@ impl DecisionReasonMetrics {
         Self {
             swap_right: c("adaptive_decision_reason_swap_right"),
             left_small: c("adaptive_decision_reason_left_small"),
+            left_guard_reached: c("adaptive_decision_reason_left_guard_reached"),
             right_crossed: c("adaptive_decision_reason_right_crossed"),
             right_error: c("adaptive_decision_reason_right_error"),
             abandoned: c("adaptive_decision_reason_abandoned"),
@@ -147,6 +193,9 @@ impl DecisionReasonMetrics {
         match decision {
             Decision::SwapRight => self.swap_right.add(1),
             Decision::KeepLeft(Reason::LeftSmall) => self.left_small.add(1),
+            Decision::KeepLeft(Reason::LeftGuardReached) => {
+                self.left_guard_reached.add(1)
+            }
             Decision::KeepLeft(Reason::RightCrossed) => self.right_crossed.add(1),
             Decision::KeepLeft(Reason::RightError) => self.right_error.add(1),
             Decision::KeepLeft(Reason::Abandoned) => self.abandoned.add(1),
@@ -364,13 +413,21 @@ impl AdaptiveBuildCoordinator {
     }
 
     /// Returns whether the sampled planned build (left) side crossed its
-    /// sampling limits. The left side is never charged the per-row hash-entry
-    /// estimate; it keeps the planned build side and its dynamic-filter
-    /// pushdown whenever it finishes within all sampling limits.
-    fn left_over(&self, left: &Side) -> bool {
-        left.bytes > self.left_cap
-            || left.batches > self.max_batches
-            || left.rows > self.max_rows
+    /// sampling limits, and why. Byte overflow takes precedence over the
+    /// internal batch- and row-count guards so a genuinely large build side
+    /// still samples the probe side and may swap; a count-only crossing is
+    /// not evidence that the probe side is smaller. The left side is never
+    /// charged the per-row hash-entry estimate; it keeps the planned build
+    /// side and its dynamic-filter pushdown whenever it finishes within all
+    /// sampling limits.
+    fn left_overflow(&self, left: &Side) -> Option<LeftOverflow> {
+        if left.bytes > self.left_cap {
+            Some(LeftOverflow::Bytes)
+        } else if left.batches > self.max_batches || left.rows > self.max_rows {
+            Some(LeftOverflow::CountGuard)
+        } else {
+            None
+        }
     }
 
     /// Returns whether the sampled planned probe (right) side crossed its
@@ -428,6 +485,7 @@ impl AdaptiveBuildCoordinator {
                     *slot = true;
                     return Claim::Adaptive(Ticket {
                         coordinator: Arc::clone(self),
+                        release_pending: AtomicBool::new(false),
                     });
                 }
                 _ => {
@@ -466,16 +524,28 @@ impl AdaptiveBuildCoordinator {
         match side {
             JoinSide::Left => {
                 inner.l.add(bytes, rows);
-                if inner.phase == Phase::SampleLeft
-                    && !inner.filter_released
-                    && self.left_over(&inner.l)
-                {
-                    inner.filter_released = true;
-                    inner.phase = Phase::ReleasingFilter;
-                    self.tx.send_replace(Phase::ReleasingFilter);
-                    true
-                } else {
-                    false
+                if inner.phase != Phase::SampleLeft || inner.filter_released {
+                    return false;
+                }
+                match self.left_overflow(&inner.l) {
+                    Some(LeftOverflow::Bytes) => {
+                        inner.filter_released = true;
+                        inner.phase = Phase::ReleasingFilter;
+                        self.tx.send_replace(Phase::ReleasingFilter);
+                        true
+                    }
+                    Some(LeftOverflow::CountGuard) => {
+                        // A count-only guard crossing is not evidence that the
+                        // probe side is smaller: keep the planned build side
+                        // and its live dynamic filter immediately, without
+                        // polling the probe side or releasing the filter.
+                        self.transition_to_decided_locked(
+                            inner,
+                            Decision::KeepLeft(Reason::LeftGuardReached),
+                        );
+                        false
+                    }
+                    None => false,
                 }
             }
             JoinSide::Right => {
@@ -492,7 +562,7 @@ impl AdaptiveBuildCoordinator {
         }
     }
 
-    fn release_filter_and_enter_sample_right(&self) {
+    fn discharge_accumulator(&self) {
         #[cfg(test)]
         {
             let hook = self.before_filter_release_hook.lock().clone();
@@ -503,6 +573,25 @@ impl AdaptiveBuildCoordinator {
         if let Some(acc) = self.accumulator.upgrade() {
             acc.cancel_all_partitions_and_wait();
         }
+    }
+
+    /// Discharges the dynamic-filter accumulator (all `P` slots canceled,
+    /// finalization and `mark_complete()` included) without publishing
+    /// `SampleRight`.
+    ///
+    /// Used by the partition that claimed the filter release when its own
+    /// retention fails or it is cancelled mid-release: the claimant still
+    /// owns the discharge — siblings waiting on filter completion must
+    /// never hang — but the coordinator stays in `ReleasingFilter` so the
+    /// failing stream's terminal cleanup (`abandon`) publishes a terminal
+    /// `KeepLeft` decision that peers apply without ever polling the
+    /// probe side on this path.
+    fn discharge_filter_without_publishing_sample_right(&self) {
+        self.discharge_accumulator();
+    }
+
+    fn release_filter_and_enter_sample_right(&self) {
+        self.discharge_accumulator();
         let mut inner = self.inner.lock();
         if inner.phase == Phase::ReleasingFilter {
             inner.phase = Phase::SampleRight;
@@ -510,53 +599,202 @@ impl AdaptiveBuildCoordinator {
         }
     }
 
-    /// Admits a batch returned by an in-flight child poll, serialized with
-    /// coordinator phase transitions under `self.inner`.
+    /// Admits a batch returned by an in-flight child poll.
     ///
-    /// While the coordinator is still in `side`'s sampling phase, this reserves
-    /// memory in `buf`, records the batch on the coordinator, and returns
-    /// `Ok(Some(bytes))`. If another partition already transitioned the
-    /// coordinator out of `side`'s sampling phase (for example, `SampleLeft` ->
-    /// `ReleasingFilter`) before the poll returned, the batch is stashed
-    /// unreserved in `buf` for exact-order replay without touching `buf.res`
-    /// and this returns `Ok(None)`.
+    /// The sampling decision and memory accounting are deliberately separate:
+    /// whether a batch counts toward the decision depends only on the
+    /// coordinator phase and budget, while every retained batch goes through
+    /// the same reserved-or-single-batch-spilled path.
     ///
-    /// When the planned left side first exceeds the sampling limit in
+    /// While the coordinator is still in `side`'s sampling phase, this records
+    /// the batch on the coordinator and counts it in the sampled-byte
+    /// metrics. Two kinds of batches are retained without counting toward the
+    /// sampling decision or the metrics:
+    ///
+    /// * For the planned probe (right) side in `SampleRight`, the prospective
+    ///   join-wide totals (this batch's incremental unique backing buffer
+    ///   bytes, its row charge, and the batch count) are evaluated under the
+    ///   coordinator lock BEFORE any reservation attempt, so a batch that
+    ///   crosses the probe budget publishes `KeepLeft(RightCrossed)` first and
+    ///   a failing reservation can never preempt that fallback decision.
+    /// * A batch returning from an in-flight poll after the coordinator left
+    ///   this side's sampling phase (for example, another partition already
+    ///   transitioned it). Its final role may be unknown, so it is excluded
+    ///   from decision totals and metrics but still retained for exact-order
+    ///   replay.
+    ///
+    /// Retention happens outside the coordinator lock: a batch that fits the
+    /// side's reservation is appended charged (committing its buffer addresses
+    /// to the side's `RecordBatchMemoryCounter` only after the reservation
+    /// succeeds); otherwise only that trailing batch is written to a spill
+    /// file and just the file handle is retained, dropping the `RecordBatch`
+    /// so its backing allocation is released immediately. Ordinary in-phase
+    /// sampled-prefix batches (in-budget left samples and under-budget right
+    /// samples) count toward decision totals before storage, so they are
+    /// strictly reserved: spilling them would let repeated zero-copy slices of
+    /// one allocation inflate decision bytes without committing addresses,
+    /// so a batch that does not fit fails with the original reservation
+    /// error. Only a crossing batch (the left byte-threshold winner or a
+    /// right probe-budget crosser, whose decision is already published) or a
+    /// late post-phase-change batch (excluded from decision totals) may
+    /// spill; its write runs on the blocking pool through
+    /// [`Ticket::poll_admission`] so it never blocks the async worker
+    /// polling the join.
+    ///
+    /// When the planned left side first exceeds the byte threshold in
     /// `SampleLeft`, the winning partition transitions the coordinator to
     /// `ReleasingFilter` under the lock (parking peers so they stop polling
     /// and buffering `Left`), discharges all `P` accumulator slots and waits
-    /// for actual filter completion (`lit(true)`) outside the lock, and only
-    /// then publishes `SampleRight` to peers (unless a terminal decision was
-    /// reached concurrently during the release window).
+    /// for actual filter completion (`lit(true)`), and only then publishes
+    /// `SampleRight` to peers (unless a terminal decision was reached
+    /// concurrently during the release window). The winner guarantees the
+    /// discharge even when its own retention fails or it is cancelled
+    /// mid-release: siblings waiting on filter completion can never hang.
     pub(super) fn admit_batch(
         &self,
         side: JoinSide,
         buf: &mut SideBuf,
         batch: RecordBatch,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Admission> {
         let expected_phase = match side {
             JoinSide::Left => Phase::SampleLeft,
             JoinSide::Right => Phase::SampleRight,
-            JoinSide::None => return Ok(None),
+            JoinSide::None => return Ok(Admission::Done(None)),
         };
         let rows = batch.num_rows();
-        let (bytes, should_release_filter) = {
+        // Prospective incremental unique backing bytes, evaluated without
+        // mutating the side's counter so a failed or spilled batch never
+        // leaks buffer addresses into it (later batches sharing those
+        // buffers must never under-charge).
+        let bytes = buf.counter.peek_batch(&batch);
+
+        // Decide under the coordinator lock, before any reservation attempt,
+        // so a failing reservation can never preempt the sampling decision.
+        let (count_sampled, should_release_filter) = {
             let mut inner = self.inner.lock();
             if inner.phase != expected_phase {
-                buf.push_unreserved(batch);
-                return Ok(None);
+                if side == JoinSide::Right
+                    && matches!(inner.phase, Phase::Decided(Decision::SwapRight))
+                {
+                    // SwapRight requires right EOF from every partition, and the
+                    // ticket holding this in-flight right poll cannot have
+                    // reported its own EOF yet, so this is unreachable under the
+                    // current stream protocol. Fail loudly instead of silently
+                    // parking build input off the books.
+                    return Err(internal_datafusion_err!(
+                        "late right batch observed after SwapRight decision"
+                    ));
+                }
+                (false, false)
+            } else {
+                match side {
+                    JoinSide::Left => {
+                        let should_release_filter =
+                            self.record_batch_locked(&mut inner, side, bytes, rows);
+                        (true, should_release_filter)
+                    }
+                    JoinSide::Right => {
+                        let prospective = Side {
+                            bytes: inner.r.bytes.saturating_add(bytes),
+                            rows: inner.r.rows.saturating_add(rows),
+                            batches: inner.r.batches.saturating_add(1),
+                            done: inner.r.done,
+                        };
+                        if self.right_over(&prospective) {
+                            // Publish the fallback decision first: a failed
+                            // reservation while storing this crossing batch must
+                            // never prevent the `KeepLeft` fallback.
+                            self.transition_to_decided_locked(
+                                &mut inner,
+                                Decision::KeepLeft(Reason::RightCrossed),
+                            );
+                            (false, false)
+                        } else {
+                            inner.r.add(bytes, rows);
+                            (true, false)
+                        }
+                    }
+                    JoinSide::None => unreachable!("handled above"),
+                }
             }
-            let bytes = buf.push_batch(batch)?;
-            let should_release_filter =
-                self.record_batch_locked(&mut inner, side, bytes, rows);
-            (bytes, should_release_filter)
         };
 
-        if should_release_filter {
-            self.release_filter_and_enter_sample_right();
-        }
+        // Only a crossing batch (this admission already published its
+        // decision under the lock) or a late post-phase-change batch (excluded
+        // from decision totals) may spill; ordinary in-phase sampled-prefix
+        // admission is strictly reserved so repeated slices of one allocation
+        // can never inflate decision bytes without committing addresses.
+        let mode = if should_release_filter || !count_sampled {
+            RetainMode::ReservedOrSpilled
+        } else {
+            RetainMode::ReservedOnly
+        };
 
-        Ok(Some(bytes))
+        let retention = buf.begin_retain(
+            batch,
+            bytes,
+            mode,
+            PendingAdmission {
+                bytes,
+                count_sampled,
+                owns_filter_release: should_release_filter,
+            },
+        );
+        match retention {
+            Ok(RetainOutcome::Retained) => {
+                if should_release_filter {
+                    self.release_filter_and_enter_sample_right();
+                }
+                Ok(Admission::Done(count_sampled.then_some(bytes)))
+            }
+            Ok(RetainOutcome::Spilling) => Ok(Admission::Spilling {
+                owns_filter_release: should_release_filter,
+            }),
+            Err(err) => {
+                // This admission already claimed the dynamic-filter release
+                // under the lock: the claimant owns the discharge even when
+                // its own retention fails, but `SampleRight` is never
+                // published on this failure path — the failing stream's
+                // terminal cleanup abandons the coordinator into a terminal
+                // decision right after, so peers never poll the probe side.
+                if should_release_filter {
+                    self.discharge_filter_without_publishing_sample_right();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Drives an in-flight single-batch spill write for `buf` to completion,
+    /// outside the coordinator lock. On success the spill file handle is
+    /// retained in exact per-partition arrival order and `Some(bytes)` counts
+    /// the batch toward its side's sampled-byte metrics; on failure the error
+    /// is propagated for the caller to fail the stream (any filter release
+    /// claimed by the admission is discharged without publishing
+    /// `SampleRight`).
+    pub(super) fn poll_admission(
+        &self,
+        buf: &mut SideBuf,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<usize>>> {
+        let Some(admission) = buf.pending_admission() else {
+            return Poll::Ready(Ok(None));
+        };
+        match buf.poll_pending_spill(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                if admission.owns_filter_release {
+                    self.release_filter_and_enter_sample_right();
+                }
+                Poll::Ready(Ok(admission.count_sampled.then_some(admission.bytes)))
+            }
+            Poll::Ready(Err(err)) => {
+                if admission.owns_filter_release {
+                    self.discharge_filter_without_publishing_sample_right();
+                }
+                Poll::Ready(Err(err))
+            }
+        }
     }
 
     /// Records a sampled batch directly (used by coordinator unit tests).
@@ -611,12 +849,36 @@ impl AdaptiveBuildCoordinator {
     }
 }
 
+/// Result of starting the admission of one child batch.
+#[derive(Debug)]
+pub(super) enum Admission {
+    /// Admission finished: `Some(bytes)` counts the batch toward its side's
+    /// sampled-byte metrics.
+    Done(Option<usize>),
+    /// The trailing batch did not fit its side's reservation, so its
+    /// single-batch spill write is running on the blocking pool. Drive it to
+    /// completion with [`Ticket::poll_admission`] before admitting any
+    /// further batch (per-partition retained batches must keep exact arrival
+    /// order).
+    Spilling {
+        /// Whether this admission claimed the dynamic-filter release and
+        /// owns discharging it once the write resolves.
+        owns_filter_release: bool,
+    },
+}
+
 /// Exclusive per-partition RAII ticket into an [`AdaptiveBuildCoordinator`].
 ///
 /// Dropping a ticket before a terminal decision abandons adaptive sampling
 /// so sibling partitions never strand.
 pub(super) struct Ticket {
     coordinator: Arc<AdaptiveBuildCoordinator>,
+    /// Set while an admission started by this ticket claimed the
+    /// dynamic-filter release and its single-batch spill write is still in
+    /// flight. The claimant owns the accumulator discharge even when the
+    /// stream is cancelled mid-release, so siblings waiting on filter
+    /// completion can never hang.
+    release_pending: AtomicBool,
 }
 
 impl Ticket {
@@ -637,8 +899,34 @@ impl Ticket {
         side: JoinSide,
         buf: &mut SideBuf,
         batch: RecordBatch,
-    ) -> Result<Option<usize>> {
-        self.coordinator.admit_batch(side, buf, batch)
+    ) -> Result<Admission> {
+        let admission = self.coordinator.admit_batch(side, buf, batch)?;
+        if let Admission::Spilling {
+            owns_filter_release: true,
+        } = admission
+        {
+            // The discharge for this claimed release is deferred until the
+            // spill write resolves; remember the obligation so cancelling
+            // the stream mid-write still discharges the accumulator.
+            self.release_pending.store(true, Ordering::Release);
+        }
+        Ok(admission)
+    }
+
+    /// Drives an in-flight single-batch spill write for `buf` to completion
+    /// (see [`AdaptiveBuildCoordinator::poll_admission`]).
+    pub(super) fn poll_admission(
+        &self,
+        buf: &mut SideBuf,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<usize>>> {
+        let result = self.coordinator.poll_admission(buf, cx);
+        if result.is_ready() {
+            // The admission finished (successfully or with an error): any
+            // filter release it claimed was discharged while resolving it.
+            self.release_pending.store(false, Ordering::Release);
+        }
+        result
     }
 
     #[cfg(test)]
@@ -662,6 +950,15 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
+        if self.release_pending.swap(false, Ordering::AcqRel) {
+            // Cancelled mid-release (for example the stream was dropped while
+            // its admission spill write was still in flight): the claimant
+            // still owns the accumulator discharge so filter waiters never
+            // hang, without publishing `SampleRight` — the abandon below
+            // publishes a terminal decision peers apply immediately.
+            self.coordinator
+                .discharge_filter_without_publishing_sample_right();
+        }
         self.coordinator.abandon(Reason::Abandoned);
     }
 }
@@ -684,103 +981,520 @@ impl BuildPrefix {
     }
 }
 
-/// Per-side sample buffer holding sampled batches and their reserved memory.
+/// One retained sampled batch, in arrival order: either still held in
+/// memory with its unique backing bytes charged to the side's
+/// [`MemoryReservation`], or written to a single-batch spill file so only the
+/// file handle is retained.
+pub(super) enum RetainedBatch {
+    /// Held in memory. Its unique backing buffer addresses are committed to
+    /// the side's `RecordBatchMemoryCounter` and charged to `res`.
+    Reserved(RecordBatch),
+    /// Written to its own spill file; the `RecordBatch` and its backing
+    /// allocation were dropped immediately after the write. Replay decodes
+    /// it on demand after the reserved prefix.
+    Spilled(Arc<dyn SpillFile>),
+}
+
+/// Message used when spilling a single retained sampled batch to disk.
+const RETAINED_BATCH_SPILL_REQUEST: &str = "HashJoinExec adaptive sampling spill";
+
+/// Whether a trailing batch that does not fit its side's reservation may be
+/// written to a single-batch spill file, or must fail with the original
+/// reservation error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetainMode {
+    /// Reserved-or-error: ordinary in-phase sampled-prefix admission. The
+    /// batch's prospective bytes are already committed to decision totals, so
+    /// it must never spill: a spilled batch's buffer addresses are never
+    /// committed to the counter, which would let a later zero-copy slice of
+    /// the same allocation re-charge decision bytes.
+    ReservedOnly,
+    /// Reserved-or-spilled: a crossing batch (the left byte-threshold winner
+    /// or a right probe-budget crosser, whose sampling decision was already
+    /// published) or a batch returned from an in-flight poll after its
+    /// side's sampling phase ended (excluded from decision totals). Spilling
+    /// these can never inflate the sampling decision.
+    ReservedOrSpilled,
+}
+
+/// Admission metadata for a trailing batch whose single-batch spill write is
+/// in flight on the blocking pool.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingAdmission {
+    /// Incremental unique backing bytes of the spilled batch (excluded from
+    /// the reservation; still reported as its sampled-bytes value when the
+    /// batch counted toward the sampling decision).
+    pub(super) bytes: usize,
+    /// Whether the batch counts toward its side's sampled-byte metrics.
+    pub(super) count_sampled: bool,
+    /// Whether this admission claimed the dynamic-filter release and owns
+    /// discharging it once the write resolves.
+    pub(super) owns_filter_release: bool,
+}
+
+/// In-flight single-batch spill write for a trailing retained batch.
+struct PendingSpill {
+    /// Admission metadata for the spilled trailing batch.
+    admission: PendingAdmission,
+    /// The not-yet-started spill payload, shared with the blocking closure
+    /// (which claims it only when a blocking worker actually starts the
+    /// write) so the stream keeps owning the batch: dropping the
+    /// [`PendingSpill`] reclaims it immediately instead of leaving it
+    /// captured by an aborted write task still sitting in the blocking
+    /// queue behind busy blocking workers.
+    queued: Arc<Mutex<Option<RecordBatch>>>,
+    /// Blocking write task. Dropping it aborts a not-yet-started write, while
+    /// a finished (or already-running) write's spill file is cleaned up
+    /// through its RAII handle once the task result is dropped by the runtime.
+    task: SpawnedTask<Result<Option<Arc<dyn SpillFile>>>>,
+}
+
+impl Drop for PendingSpill {
+    fn drop(&mut self) {
+        // Cancelled while the write had not started (or had not claimed the
+        // payload yet): reclaim the queued batch immediately so its backing
+        // allocation is freed even while the aborted write task still sits in
+        // Tokio's blocking queue behind busy blocking workers. A write that
+        // already claimed the batch keeps it until it finishes, and its file
+        // result is released through the task's RAII cleanup.
+        drop(self.queued.lock().take());
+    }
+}
+
+/// Outcome of starting the retention of one admitted batch.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RetainOutcome {
+    /// Retention finished: appended charged. A spilled batch always resolves
+    /// through [`RetainOutcome::Spilling`] instead.
+    Retained,
+    /// The single-batch spill write is in flight; drive it with
+    /// [`SideBuf::poll_pending_spill`].
+    Spilling,
+}
+
+/// Per-side sample buffer holding retained batches and their reserved memory.
 pub(super) struct SideBuf {
-    pub(super) batches: VecDeque<RecordBatch>,
-    /// Trailing batch(es) returned by an in-flight child poll after the
-    /// coordinator already moved past this side's sampling phase. Preserved in
-    /// exact order without growing `self.res`.
-    pub(super) unreserved: VecDeque<RecordBatch>,
+    /// Retained batches in arrival order: charged in-memory batches plus
+    /// single-batch spill files for batches that did not fit the reservation
+    /// (crossing batches and batches returned from in-flight polls after
+    /// their side's sampling phase ended).
+    pub(super) retained: VecDeque<RetainedBatch>,
     pub(super) counter: RecordBatchMemoryCounter,
     pub(super) res: MemoryReservation,
+    /// Spill manager used to retain a batch that does not fit `res` and to
+    /// replay spilled batches on demand.
+    pub(super) spill: SpillManager,
+    /// In-flight single-batch spill write for the trailing batch, if any: it
+    /// must complete (or fail) before any further batch is admitted so
+    /// retained batches keep exact arrival order.
+    pending_spill: Option<PendingSpill>,
     pub(super) eof: bool,
     pub(super) err: Option<DataFusionError>,
 }
 
 impl SideBuf {
-    pub(super) fn new(res: MemoryReservation) -> Self {
+    pub(super) fn new(res: MemoryReservation, spill: SpillManager) -> Self {
         Self {
-            batches: VecDeque::new(),
-            unreserved: VecDeque::new(),
+            retained: VecDeque::new(),
             counter: RecordBatchMemoryCounter::new(),
             res,
+            spill,
+            pending_spill: None,
             eof: false,
             err: None,
         }
     }
 
-    /// Counts incremental memory for `batch`, grows the reservation, and buffers
-    /// the batch. Returns the incremental byte count on success.
-    pub(super) fn push_batch(&mut self, batch: RecordBatch) -> Result<usize> {
-        let bytes = self.counter.count_batch(&batch);
-        self.res.try_grow(bytes)?;
-        self.batches.push_back(batch);
+    /// Begins retaining `batch`: appends it charged to the reservation when
+    /// its incremental unique backing bytes (peeked by the caller as `bytes`)
+    /// fit, or writes only this batch to a spill file and retains just the
+    /// file handle otherwise (only when `mode` allows spilling).
+    ///
+    /// Buffer addresses are committed to `counter` only after the reservation
+    /// succeeds — and unconditionally, outside any `debug_assert_eq!`, so
+    /// release builds commit them too — so later zero-copy slices of the same
+    /// allocation dedup to zero instead of being charged in full again. A
+    /// failed or spilled batch never leaks addresses into the counter:
+    /// later batches sharing its backing buffers must never silently
+    /// under-charge.
+    ///
+    /// When spilling is allowed but does not fit `res`, the write runs on the
+    /// blocking pool (see [`RetainOutcome::Spilling`]) so it never blocks the
+    /// async worker polling the join; when the disk manager is disabled (or
+    /// the write fails), a clean resource/I-O error naming the spill attempt
+    /// is returned rather than parking the batch off the books.
+    pub(super) fn begin_retain(
+        &mut self,
+        batch: RecordBatch,
+        bytes: usize,
+        mode: RetainMode,
+        admission: PendingAdmission,
+    ) -> Result<RetainOutcome> {
+        debug_assert!(
+            self.pending_spill.is_none(),
+            "the previous admission's spill write must be driven to completion before admitting another batch"
+        );
+        match self.res.try_grow(bytes) {
+            Ok(()) => {
+                // Commit the batch's buffer addresses to the counter only
+                // after the reservation succeeded (so a failed or spilled
+                // batch never leaks them), and unconditionally: in release
+                // builds too, so later zero-copy slices of the same
+                // allocation dedup to zero instead of double-charging.
+                let committed = self.counter.count_batch(&batch);
+                debug_assert_eq!(committed, bytes);
+                self.retained.push_back(RetainedBatch::Reserved(batch));
+                Ok(RetainOutcome::Retained)
+            }
+            Err(err) => match mode {
+                // Ordinary in-phase sampled-prefix admission: without a
+                // spill there is no honest way to retain this batch, so
+                // surface the original pool error instead of parking it
+                // off the books (spilling it would let later slices of the
+                // same allocation inflate decision bytes).
+                RetainMode::ReservedOnly => Err(err),
+                // Only this trailing batch goes to disk, outside any
+                // coordinator lock; the `RecordBatch` is dropped once the
+                // write finishes so its backing allocation is released
+                // immediately, and just the spill file handle is retained
+                // for on-demand replay after the reserved prefix.
+                RetainMode::ReservedOrSpilled => self.start_spill_write(batch, admission),
+            },
+        }
+    }
+
+    /// Offloads the single-batch spill write of a trailing crossing or late
+    /// batch to the blocking pool so it never blocks the async worker polling
+    /// the join, retaining only the pollable task. The not-yet-started
+    /// payload stays owned by the stream: the blocking closure claims it only
+    /// when a blocking worker actually starts the write (never holding the
+    /// shared lock during I/O), and dropping the [`PendingSpill`] reclaims
+    /// it immediately even while the aborted write task still sits in the
+    /// blocking queue.
+    ///
+    /// Outside a Tokio runtime (manually-driven streams) no spill file is
+    /// written at all: replaying a local spill file opens it through
+    /// `tokio::fs::File::open`, which requires a Tokio runtime, so writing a
+    /// file here that could never be read back would strand the stream.
+    /// A clean error is returned instead.
+    fn start_spill_write(
+        &mut self,
+        batch: RecordBatch,
+        admission: PendingAdmission,
+    ) -> Result<RetainOutcome> {
+        let spill = self.spill.clone();
+        let queued = Arc::new(Mutex::new(Some(batch)));
+        let queued_for_task = Arc::clone(&queued);
+        let write = move || {
+            // Claim the payload when the write actually starts: `None` means
+            // the stream was dropped first, so there is nothing to write.
+            let Some(batch) = queued_for_task.lock().take() else {
+                return Ok(None);
+            };
+            let file = spill
+                .spill_record_batch_and_finish(
+                    std::slice::from_ref(&batch),
+                    RETAINED_BATCH_SPILL_REQUEST,
+                )?
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "spill manager returned no file for a retained sampled batch"
+                    )
+                })?;
+            // The write finished: the batch (and its backing allocation) is
+            // dropped with this closure's frame, leaving just the file
+            // handle.
+            drop(batch);
+            Ok(Some(file))
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.pending_spill = Some(PendingSpill {
+                admission,
+                queued,
+                task: SpawnedTask::spawn_blocking(write),
+            });
+            Ok(RetainOutcome::Spilling)
+        } else {
+            Err(exec_datafusion_err!(
+                "cannot spill a retained sampled batch ({RETAINED_BATCH_SPILL_REQUEST}) \
+                 outside a Tokio runtime: replaying the spill file would require one"
+            ))
+        }
+    }
+
+    /// Returns the admission metadata of the in-flight spill write, if any.
+    pub(super) fn pending_admission(&self) -> Option<PendingAdmission> {
+        self.pending_spill.as_ref().map(|p| p.admission)
+    }
+
+    /// Drives the in-flight single-batch spill write to completion. On
+    /// success the spill file handle is appended to `retained` in exact
+    /// arrival order; on failure nothing is appended and the error is
+    /// propagated for the caller to fail the stream. The admission metadata
+    /// stays readable through [`Self::pending_admission`] until this returns
+    /// `Ready`.
+    pub(super) fn poll_pending_spill(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<()>> {
+        let Some(pending) = self.pending_spill.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let joined = match Pin::new(&mut pending.task).poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(joined) => joined,
+        };
+        // Clear the completed pending admission unconditionally: putting
+        // the `take` inside a `debug_assert!` alone would skip it (and leave
+        // the completed write task queued) with debug assertions disabled.
+        let resolved = self.pending_spill.take();
+        debug_assert!(
+            resolved.is_some(),
+            "the polled pending admission must still be present"
+        );
+        match joined {
+            Ok(Ok(Some(file))) => {
+                self.retained.push_back(RetainedBatch::Spilled(file));
+                Poll::Ready(Ok(()))
+            }
+            // The payload was reclaimed by a dropped `PendingSpill` before
+            // the write started, so nothing was written. Unreachable through
+            // this poll (a live `PendingSpill` keeps the payload queued until
+            // the running write claims it), so fail loudly rather than
+            // silently losing the batch.
+            Ok(Ok(None)) => Poll::Ready(Err(internal_datafusion_err!(
+                "spill write for a retained sampled batch was cancelled before it started"
+            ))),
+            Ok(Err(err)) => Poll::Ready(Err(err)),
+            Err(join_err) => {
+                if join_err.is_panic() {
+                    std::panic::resume_unwind(join_err.into_panic());
+                }
+                Poll::Ready(Err(internal_datafusion_err!(
+                    "spill write for a retained sampled batch was cancelled"
+                )))
+            }
+        }
+    }
+
+    /// One-shot test convenience: begins retention of `batch` and, when the
+    /// trailing batch is spilled through the blocking pool, awaits the
+    /// write to completion.
+    #[cfg(test)]
+    pub(super) async fn retain_batch(
+        &mut self,
+        batch: RecordBatch,
+        bytes: usize,
+        mode: RetainMode,
+    ) -> Result<usize> {
+        let admission = PendingAdmission {
+            bytes,
+            count_sampled: false,
+            owns_filter_release: false,
+        };
+        if self.begin_retain(batch, bytes, mode, admission)? == RetainOutcome::Spilling {
+            let buf = self;
+            futures::future::poll_fn(|cx| buf.poll_pending_spill(cx)).await?;
+        }
         Ok(bytes)
     }
 
-    /// Preserves `batch` for exact-order replay after `self.batches` without
-    /// counting it in `self.counter` or growing `self.res`.
-    pub(super) fn push_unreserved(&mut self, batch: RecordBatch) {
-        self.unreserved.push_back(batch);
-    }
-
-    /// Returns whether any sampled or unreserved batches are buffered.
+    /// Returns whether any batches are buffered.
     pub(super) fn has_buffered(&self) -> bool {
-        !self.batches.is_empty() || !self.unreserved.is_empty()
+        !self.retained.is_empty()
     }
 
-    /// Splits this buffer into a reserved [`BuildPrefix`] and a build stream
-    /// that replays any unreserved trailing batches ahead of `tail` so
-    /// `collect_left_input` counts and reserves them normally.
+    /// Splits this buffer into a reserved [`BuildPrefix`] and a remainder.
+    ///
+    /// The leading run of in-memory batches transfers into the charged
+    /// `BuildPrefix` together with `counter` and `reservation` (never charged
+    /// twice). Anything from the first spilled batch onward replays ahead of
+    /// `tail` in exact arrival order so `collect_left_input` reserves freshly
+    /// decoded spilled batches normally (or fails cleanly): spilling cannot
+    /// make a genuinely oversized build fit. Already-charged trailing
+    /// batches dedup to zero incremental bytes through the transferred
+    /// counter, so they are not double-charged.
     pub(super) fn into_prefix_and_tail(
         self,
         tail: SendableRecordBatchStream,
     ) -> (BuildPrefix, SendableRecordBatchStream) {
+        debug_assert!(
+            self.pending_spill.is_none(),
+            "an in-flight admission must be resolved before applying a sampling decision"
+        );
         let Self {
-            batches,
-            unreserved,
+            mut retained,
             counter,
             res,
+            spill,
             ..
         } = self;
+        // The leading run of charged in-memory batches (ending at the first
+        // spilled batch) transfers into the prefix; the rest is the trailing
+        // replay run in exact arrival order.
+        let mut prefix_batches = Vec::new();
+        while let Some(entry) = retained.pop_front() {
+            match entry {
+                RetainedBatch::Reserved(batch) => prefix_batches.push(batch),
+                RetainedBatch::Spilled(_) => {
+                    retained.push_front(entry);
+                    break;
+                }
+            }
+        }
         let prefix = BuildPrefix {
-            batches: Vec::from(batches),
+            batches: prefix_batches,
             counter,
             reservation: res,
         };
-        let tail = if unreserved.is_empty() {
+        let tail = if retained.is_empty() {
             tail
         } else {
-            Box::pin(UnreservedPrefixStream { unreserved, tail })
+            Box::pin(TrailingBuildStream::new(retained, spill, tail))
         };
         (prefix, tail)
     }
+
+    /// Consumes this buffer into the replay state used by [`ReplayStream`].
+    fn into_replay(self) -> (RetainedReplay, MemoryReservation, Option<DataFusionError>) {
+        debug_assert!(
+            self.pending_spill.is_none(),
+            "an in-flight admission must be resolved before replaying a sampled prefix"
+        );
+        let Self {
+            retained,
+            spill,
+            res,
+            err,
+            ..
+        } = self;
+        (
+            RetainedReplay {
+                retained,
+                spill,
+                active_decode: None,
+            },
+            res,
+            err,
+        )
+    }
 }
 
-/// Replays unreserved trailing batches ahead of `tail` before `collect_left_input`
-/// reserves their memory into the build side.
-struct UnreservedPrefixStream {
-    unreserved: VecDeque<RecordBatch>,
+/// Ordered retained-batch replay state shared by [`ReplayStream`] (probe-side
+/// prefix replay with its reservation) and [`TrailingBuildStream`] (build-side
+/// trailing replay ahead of a live tail): charged in-memory batches are
+/// yielded directly while single-batch spill files are decoded on demand, in
+/// exact arrival order.
+struct RetainedReplay {
+    retained: VecDeque<RetainedBatch>,
+    spill: SpillManager,
+    /// Decode stream for the spill file currently being replayed, if any.
+    active_decode: Option<SendableRecordBatchStream>,
+}
+
+impl RetainedReplay {
+    fn new(retained: VecDeque<RetainedBatch>, spill: SpillManager) -> Self {
+        Self {
+            retained,
+            spill,
+            active_decode: None,
+        }
+    }
+
+    /// Returns whether any charged in-memory batches remain queued.
+    fn has_reserved(&self) -> bool {
+        self.retained
+            .iter()
+            .any(|b| matches!(b, RetainedBatch::Reserved(_)))
+    }
+
+    /// Polls the next retained batch in exact arrival order: the active spill
+    /// decode stream first, then the queue (charged batches yielded directly,
+    /// spilled batches decoded on demand). Returns `Ready(None)` once every
+    /// retained batch has been yielded.
+    fn poll_next_retained(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch>>> {
+        loop {
+            if let Some(decode) = self.active_decode.as_mut() {
+                match ready!(decode.poll_next_unpin(cx)) {
+                    Some(item) => return Poll::Ready(Some(item)),
+                    None => self.active_decode = None,
+                }
+            }
+            match self.retained.pop_front() {
+                Some(RetainedBatch::Reserved(batch)) => {
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                Some(RetainedBatch::Spilled(file)) => {
+                    match self.spill.read_spill_as_stream_unbuffered(file, None) {
+                        Ok(decode) => self.active_decode = Some(decode),
+                        Err(err) => return Poll::Ready(Some(Err(err))),
+                    }
+                }
+                None => return Poll::Ready(None),
+            }
+        }
+    }
+
+    /// Makes the replay terminal after a failure: drops the active decoder
+    /// (releasing its spill-file handle) and every still-queued retained
+    /// batch (releasing any remaining spill-file handles) so a caller that
+    /// keeps the errored stream alive holds no spill files.
+    fn fail(&mut self) {
+        self.active_decode = None;
+        self.retained.clear();
+    }
+}
+
+/// Replays trailing retained batches (charged in memory or spilled to disk)
+/// ahead of `tail` so `collect_left_input` counts and reserves them into the
+/// build side like ordinary build input.
+struct TrailingBuildStream {
+    replay: RetainedReplay,
     tail: SendableRecordBatchStream,
 }
 
-impl RecordBatchStream for UnreservedPrefixStream {
+impl TrailingBuildStream {
+    fn new(
+        trailing: VecDeque<RetainedBatch>,
+        spill: SpillManager,
+        tail: SendableRecordBatchStream,
+    ) -> Self {
+        Self {
+            replay: RetainedReplay::new(trailing, spill),
+            tail,
+        }
+    }
+}
+
+impl RecordBatchStream for TrailingBuildStream {
     fn schema(&self) -> SchemaRef {
         self.tail.schema()
     }
 }
 
-impl Stream for UnreservedPrefixStream {
+impl Stream for TrailingBuildStream {
     type Item = Result<RecordBatch>;
 
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        if let Some(batch) = self.unreserved.pop_front() {
-            return Poll::Ready(Some(Ok(batch)));
+        match self.replay.poll_next_retained(cx) {
+            // A spill-read failure is terminal for the replay: drop the
+            // failed decoder and every still-queued retained batch so a
+            // caller that keeps the errored stream alive holds no spill
+            // files, and surface the error to `collect_left_input`.
+            Poll::Ready(Some(Err(err))) => {
+                self.replay.fail();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => self.tail.poll_next_unpin(cx),
         }
-        self.tail.poll_next_unpin(cx)
     }
 }
 
@@ -804,20 +1518,44 @@ pub(super) struct AdaptiveState {
     pub(super) metrics: AdaptiveMetrics,
 }
 
-/// Replays a sampled [`SideBuf`] prefix (and optional stashed error) before
-/// streaming the remaining tail.
+/// Replays a sampled [`SideBuf`] prefix (reserved batches, spilled trailing
+/// batches, and an optional stashed error) before streaming the remaining
+/// tail.
 ///
-/// Holds the entire prefix [`MemoryReservation`] until the final prefix batch
-/// is yielded (or the stream is dropped) so shared backing buffers across sliced
-/// batches are never undercharged mid-drain.
+/// Holds the entire prefix [`MemoryReservation`] until the last charged batch
+/// is yielded (or the stream is dropped) so shared backing buffers across
+/// sliced batches are never undercharged mid-drain; spilled trailing batches
+/// retain only file handles, so they are decoded on demand after the reserved
+/// prefix, before any stashed error or the live tail.
 pub(super) struct ReplayStream {
-    prefix: SideBuf,
+    queue: RetainedReplay,
+    /// Prefix reservation held until the last charged batch is yielded (or
+    /// the stream is dropped).
+    res: MemoryReservation,
+    /// Stashed error from the sampled child, replayed after the prefix.
+    err: Option<DataFusionError>,
     tail: SendableRecordBatchStream,
 }
 
 impl ReplayStream {
     pub(super) fn new(prefix: SideBuf, tail: SendableRecordBatchStream) -> Self {
-        Self { prefix, tail }
+        let (queue, res, err) = prefix.into_replay();
+        Self {
+            queue,
+            res,
+            err,
+            tail,
+        }
+    }
+
+    /// Frees the prefix reservation once no retained batch still pins
+    /// charged backing buffers (spilled trailing batches retain only file
+    /// handles), so shared backing buffers across sliced batches are never
+    /// under-charged mid-drain.
+    fn free_reservation_if_drained(&mut self) {
+        if self.res.size() > 0 && !self.queue.has_reserved() {
+            self.res.free();
+        }
     }
 }
 
@@ -834,27 +1572,39 @@ impl Stream for ReplayStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        if let Some(batch) = self.prefix.batches.pop_front() {
-            if self.prefix.batches.is_empty() && self.prefix.unreserved.is_empty() {
-                self.prefix.res.free();
+        match self.queue.poll_next_retained(cx) {
+            Poll::Ready(Some(Ok(batch))) => {
+                // Keep the prefix reservation alive until no retained batch
+                // still pins charged backing buffers.
+                self.free_reservation_if_drained();
+                return Poll::Ready(Some(Ok(batch)));
             }
-            return Poll::Ready(Some(Ok(batch)));
+            Poll::Ready(Some(Err(err))) => {
+                // A spill-read failure is terminal for the replay: drop the
+                // failed decoder (releasing its file handle), every
+                // still-queued retained batch, and the tail, and free the
+                // prefix reservation immediately instead of keeping them
+                // alive until the caller drops the errored stream.
+                self.queue.fail();
+                self.res.free();
+                let schema = self.tail.schema();
+                self.tail = Box::pin(EmptyRecordBatchStream::new(schema));
+                return Poll::Ready(Some(Err(err)));
+            }
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => {}
         }
 
-        if let Some(batch) = self.prefix.unreserved.pop_front() {
-            if self.prefix.unreserved.is_empty() {
-                self.prefix.res.free();
-            }
-            return Poll::Ready(Some(Ok(batch)));
-        }
-
-        if let Some(err) = self.prefix.err.take() {
-            self.prefix.res.free();
+        if let Some(err) = self.err.take() {
+            // The queue is fully drained here, so nothing still pins charged
+            // backing buffers; free the whole prefix reservation.
+            self.res.free();
             let schema = self.tail.schema();
             self.tail = Box::pin(EmptyRecordBatchStream::new(schema));
             return Poll::Ready(Some(Err(err)));
         }
 
+        self.free_reservation_if_drained();
         self.tail.poll_next_unpin(cx)
     }
 }
@@ -1052,34 +1802,67 @@ mod tests {
 
     #[test]
     fn coordinator_batch_and_row_count_caps_trip_on_zero_byte_batches() {
-        // Batch count cap: 64 * P = 64 for P = 1
-        let (_acc, coord, _metrics) = make_coordinator(1, 10_000, 100);
+        // Batch count cap (count-only guard): 64 * P = 64 for P = 1. A count-only
+        // crossing keeps the planned build side immediately and never releases
+        // the dynamic filter or samples the probe side.
+        let (acc, coord, metrics) = make_coordinator(1, 10_000, 100);
         let t0 = ticket(&coord, 0);
         for _ in 0..64 {
             t0.on_batch(JoinSide::Left, 0, 0);
             assert_eq!(coord.phase(), Phase::SampleLeft);
         }
         t0.on_batch(JoinSide::Left, 0, 0);
-        assert_eq!(coord.phase(), Phase::SampleRight);
-
-        // Exceeding the right-side batch cap prevents SwapRight.
-        for _ in 0..64 {
-            t0.on_batch(JoinSide::Right, 0, 0);
-            assert_eq!(coord.phase(), Phase::SampleRight);
-        }
-        t0.on_batch(JoinSide::Right, 0, 0);
         assert_eq!(
             coord.phase(),
+            Phase::Decided(Decision::KeepLeft(Reason::LeftGuardReached))
+        );
+        assert!(!coord.is_filter_released());
+        assert!(!acc.is_filter_complete_for_test());
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_decision_reason_left_guard_reached"),
+            1
+        );
+
+        // Exceeding the right-side batch cap still prevents SwapRight: right's
+        // byte/row/batch guards are unchanged.
+        let (_acc2, coord2, _metrics2) = make_coordinator(1, 10_000, 100);
+        let r0 = ticket(&coord2, 0);
+        r0.on_batch(JoinSide::Left, 20_000, 1);
+        assert_eq!(coord2.phase(), Phase::SampleRight);
+        for _ in 0..64 {
+            r0.on_batch(JoinSide::Right, 0, 0);
+            assert_eq!(coord2.phase(), Phase::SampleRight);
+        }
+        r0.on_batch(JoinSide::Right, 0, 0);
+        assert_eq!(
+            coord2.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
         );
 
-        // Row count cap: 64 * P * batch_size = 64 * 1 * 2 = 128
-        let (_acc2, coord2, _metrics2) = make_coordinator(1, 10_000, 2);
-        let r0 = ticket(&coord2, 0);
-        r0.on_batch(JoinSide::Left, 0, 128);
-        assert_eq!(coord2.phase(), Phase::SampleLeft);
-        r0.on_batch(JoinSide::Left, 0, 1);
-        assert_eq!(coord2.phase(), Phase::SampleRight);
+        // Row count cap (count-only guard): 64 * P * batch_size = 64 * 1 * 2 = 128.
+        let (_acc3, coord3, _metrics3) = make_coordinator(1, 10_000, 2);
+        let s0 = ticket(&coord3, 0);
+        s0.on_batch(JoinSide::Left, 0, 128);
+        assert_eq!(coord3.phase(), Phase::SampleLeft);
+        s0.on_batch(JoinSide::Left, 0, 1);
+        assert_eq!(
+            coord3.phase(),
+            Phase::Decided(Decision::KeepLeft(Reason::LeftGuardReached))
+        );
+        assert!(!coord3.is_filter_released());
+
+        // Byte overflow takes precedence when the byte threshold and a count
+        // guard trip on the same left batch: a genuinely large build side still
+        // samples the probe side and may swap.
+        let (_acc4, coord4, _metrics4) = make_coordinator(1, 100, 2);
+        let b0 = ticket(&coord4, 0);
+        // 200 sampled bytes > 100-byte threshold AND 5_000 rows > 128-row cap.
+        b0.on_batch(JoinSide::Left, 200, 5_000);
+        assert_eq!(coord4.phase(), Phase::SampleRight);
+        assert!(coord4.is_filter_released());
+        b0.on_batch(JoinSide::Right, 0, 1);
+        b0.on_eof(JoinSide::Right);
+        assert_eq!(coord4.phase(), Phase::Decided(Decision::SwapRight));
     }
 
     #[test]

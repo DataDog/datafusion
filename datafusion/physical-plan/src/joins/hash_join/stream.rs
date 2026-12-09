@@ -29,7 +29,7 @@ use crate::joins::Map;
 use crate::joins::MapOffset;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::adaptive::{
-    AdaptiveState, Decision, Phase, Reason, ReplayStream,
+    AdaptiveState, Admission, Decision, Phase, Reason, ReplayStream,
 };
 use crate::joins::hash_join::exec::{JoinLeftData, collect_left_input};
 use crate::joins::hash_join::shared_bounds::{
@@ -621,6 +621,33 @@ impl HashJoinStream {
             let adaptive = self.adaptive.as_deref_mut().ok_or_else(|| {
                 internal_datafusion_err!("Expected adaptive state in AdaptiveSample")
             })?;
+
+            // Drive any in-flight single-batch spill write to completion
+            // before polling children, applying a decision, or parking on the
+            // phase watch: the pending batch's decision was already recorded
+            // (and may own the deferred filter release), and per-partition
+            // retained batches must keep exact arrival order. Parking on the
+            // phase watch instead would strand the partition that claimed the
+            // release (only it can publish `SampleRight` after the write).
+            for (side_buf, sampled_bytes_metric) in [
+                (&mut adaptive.lb, &adaptive.metrics.sampled_left_bytes),
+                (&mut adaptive.rb, &adaptive.metrics.sampled_right_bytes),
+            ] {
+                if side_buf.pending_admission().is_none() {
+                    continue;
+                }
+                let sampled = ready!(adaptive.h.poll_admission(side_buf, cx))?;
+                if let Some(bytes) = sampled {
+                    sampled_bytes_metric.add(bytes);
+                    ready_batches += 1;
+                    if ready_batches >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                }
+                continue;
+            }
+
             let phase = adaptive.h.phase();
 
             if let Phase::Decided(decision) = phase {
@@ -632,17 +659,27 @@ impl HashJoinStream {
                 Phase::SampleLeft if !adaptive.lb.eof => {
                     match adaptive.left.poll_next_unpin(cx) {
                         Poll::Ready(Some(Ok(batch))) => {
-                            if let Some(bytes) = adaptive.h.admit_batch(
+                            match adaptive.h.admit_batch(
                                 JoinSide::Left,
                                 &mut adaptive.lb,
                                 batch,
                             )? {
-                                adaptive.metrics.sampled_left_bytes.add(bytes);
-                                ready_batches += 1;
-                                if ready_batches >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL {
-                                    cx.waker().wake_by_ref();
-                                    return Poll::Pending;
+                                Admission::Done(sampled) => {
+                                    if let Some(bytes) = sampled {
+                                        adaptive.metrics.sampled_left_bytes.add(bytes);
+                                        ready_batches += 1;
+                                        if ready_batches
+                                            >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL
+                                        {
+                                            cx.waker().wake_by_ref();
+                                            return Poll::Pending;
+                                        }
+                                    }
                                 }
+                                // The trailing batch's spill write is in
+                                // flight: the loop top drives it to
+                                // completion before any further child poll.
+                                Admission::Spilling { .. } => {}
                             }
                             continue;
                         }
@@ -665,17 +702,24 @@ impl HashJoinStream {
                     }
                     match self.right.poll_next_unpin(cx) {
                         Poll::Ready(Some(Ok(batch))) => {
-                            if let Some(bytes) = adaptive.h.admit_batch(
+                            match adaptive.h.admit_batch(
                                 JoinSide::Right,
                                 &mut adaptive.rb,
                                 batch,
                             )? {
-                                adaptive.metrics.sampled_right_bytes.add(bytes);
-                                ready_batches += 1;
-                                if ready_batches >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL {
-                                    cx.waker().wake_by_ref();
-                                    return Poll::Pending;
+                                Admission::Done(sampled) => {
+                                    if let Some(bytes) = sampled {
+                                        adaptive.metrics.sampled_right_bytes.add(bytes);
+                                        ready_batches += 1;
+                                        if ready_batches
+                                            >= MAX_ADAPTIVE_READY_BATCHES_PER_POLL
+                                        {
+                                            cx.waker().wake_by_ref();
+                                            return Poll::Pending;
+                                        }
+                                    }
                                 }
+                                Admission::Spilling { .. } => {}
                             }
                             continue;
                         }

@@ -1147,10 +1147,15 @@ config_namespace! {
         /// build (left) side before building the hash table. If that side finishes
         /// within all sampling limits (this byte threshold plus internal batch and
         /// row limits), the join keeps the planned build side and preserves its
-        /// dynamic-filter pushdown. Once the planned build side exceeds any limit,
-        /// the join releases the dynamic filter to `true`, samples the planned
-        /// probe (right) side, and swaps build and probe roles in-stream when the
-        /// probe side completes within its swap-eligibility budget.
+        /// dynamic-filter pushdown. When the planned build side's retained bytes
+        /// exceed this byte threshold, the join releases the dynamic filter to
+        /// `true`, samples the planned probe (right) side, and swaps build and
+        /// probe roles in-stream when the probe side completes within its
+        /// swap-eligibility budget. If instead only the internal batch or row
+        /// limit trips while retained bytes stay within this threshold, the join
+        /// keeps the planned build side and its dynamic-filter pushdown
+        /// immediately without sampling the probe side: a batch- or row-count
+        /// guard crossing is not evidence that the probe side is smaller.
         ///
         /// Probe-side swap eligibility is capped at `min(threshold_bytes, 32 MiB)`
         /// effective bytes, charging an internal estimate of 16 bytes of hash-table

@@ -21,7 +21,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -31,13 +33,12 @@ use arrow::array::ArrayRef;
 use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-#[cfg(not(feature = "force_hash_collisions"))]
-use datafusion_common::DataFusionError;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, ScalarValue, exec_err,
+    DataFusionError, JoinSide, JoinType, NullEquality, Result, ScalarValue, exec_err,
 };
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
@@ -46,7 +47,7 @@ use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
-use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
@@ -69,8 +70,8 @@ use crate::filter::FilterExecBuilder;
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::hash_utils::create_hashes;
 use crate::joins::hash_join::adaptive::{
-    AdaptiveBuildCoordinator, Claim, Decision, Phase, Reason, ReplayStream, SideBuf,
-    Ticket,
+    AdaptiveBuildCoordinator, Claim, Decision, PendingAdmission, Phase, Reason,
+    ReplayStream, RetainMode, RetainedBatch, SideBuf, Ticket,
 };
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::joins::hash_join::adaptive::{
@@ -82,10 +83,11 @@ use crate::joins::hash_join::shared_bounds::{
 };
 use crate::joins::utils::{ColumnIndex, JoinFilter};
 use crate::joins::{JoinOn, PartitionMode};
-use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet, SpillMetrics};
 #[cfg(not(feature = "force_hash_collisions"))]
 use crate::repartition::REPARTITION_RANDOM_STATE;
 use crate::repartition::RepartitionExec;
+use crate::spill::SpillManager;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
     PlanProperties, RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
@@ -95,6 +97,12 @@ use crate::{
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(not(feature = "force_hash_collisions"))]
 const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for an in-flight single-batch spill write to resolve on the
+/// blocking pool while manually driving a stream: such writes are tiny and
+/// either complete in milliseconds or fail immediately, so this is a very
+/// generous margin.
+#[cfg(not(feature = "force_hash_collisions"))]
+const SPILL_WRITE_WAIT: Duration = Duration::from_secs(2);
 
 /// Wraps a [`GreedyMemoryPool`] while recording peak reserved bytes.
 #[derive(Debug)]
@@ -207,6 +215,16 @@ fn metric_sum(metrics: &MetricsSet, name: &str) -> usize {
     metrics.sum_by_name(name).map(|v| v.as_usize()).unwrap_or(0)
 }
 
+/// Spill manager for direct [`SideBuf`] tests: a default runtime environment
+/// (temporary files on the local disk) and an unregistered metric set.
+fn sidebuf_test_spiller(schema: &SchemaRef) -> SpillManager {
+    SpillManager::new(
+        Arc::new(RuntimeEnv::default()),
+        SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+        Arc::clone(schema),
+    )
+}
+
 fn assert_no_adaptive_metrics(metrics: &MetricsSet) {
     for name in [
         "adaptive_build_swapped",
@@ -217,6 +235,7 @@ fn assert_no_adaptive_metrics(metrics: &MetricsSet) {
         "adaptive_decision_wall_time",
         "adaptive_decision_reason_swap_right",
         "adaptive_decision_reason_left_small",
+        "adaptive_decision_reason_left_guard_reached",
         "adaptive_decision_reason_right_crossed",
         "adaptive_decision_reason_right_error",
         "adaptive_decision_reason_abandoned",
@@ -707,7 +726,6 @@ enum Step {
     Wait(Arc<Notify>),
     Sleep(Duration),
     WaitFilterComplete(Arc<DynamicFilterPhysicalExpr>),
-    #[cfg(not(feature = "force_hash_collisions"))]
     NotifyThenWait {
         signal: Arc<Notify>,
         gate: Arc<Notify>,
@@ -768,7 +786,6 @@ impl Stream for ScriptedStream {
                         df.wait_complete().await;
                     }));
                 }
-                #[cfg(not(feature = "force_hash_collisions"))]
                 Some(Step::NotifyThenWait { signal, gate }) => {
                     signal.notify_one();
                     self.active_fut = Some(Box::pin(async move {
@@ -1949,7 +1966,9 @@ async fn adaptive_oom_avoidance_balanced_62_partitions() -> Result<()> {
         metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
         1
     );
-    assert_eq!(metric_sum(&metrics, "spill_count"), 0);
+    // `sum_by_name` deliberately excludes spill metric values, so this assert
+    // goes through the spill-specific aggregation and actually checks zero.
+    assert_eq!(metrics.spill_count(), Some(0));
     assert!(adapt_pool.peak_reserved() <= pool_limit);
     drop(adapt_join);
     assert_pool_returns_to_zero(&adapt_pool).await;
@@ -3147,9 +3166,15 @@ async fn adaptive_replay_holds_full_shared_buffer_reservation_until_drained() ->
     let pool = Arc::new(PeakTrackingMemoryPool::new(16 * 1024 * 1024));
     let res = MemoryConsumer::new("HashJoinInput[0]")
         .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
-    let mut buf = SideBuf::new(res);
-    let b0_bytes = buf.push_batch(slice0)?;
-    let b1_bytes = buf.push_batch(slice1)?;
+    let mut buf = SideBuf::new(res, sidebuf_test_spiller(&schema));
+    let b0_bytes = buf.counter.peek_batch(&slice0);
+    let b0_bytes = buf
+        .retain_batch(slice0, b0_bytes, RetainMode::ReservedOnly)
+        .await?;
+    let b1_bytes = buf.counter.peek_batch(&slice1);
+    let b1_bytes = buf
+        .retain_batch(slice1, b1_bytes, RetainMode::ReservedOnly)
+        .await?;
     assert!(
         b0_bytes >= 200 * 1024,
         "first slice should charge whole shared buffer"
@@ -3188,56 +3213,88 @@ async fn adaptive_replay_holds_full_shared_buffer_reservation_until_drained() ->
     Ok(())
 }
 
+/// A spilled trailing batch is replayed (decoded on demand) after the reserved
+/// prefix and before the live tail, and the replay reservation is released as
+/// soon as no charged batch remains, even while the spill file is still
+/// unread: spilled trailing batches retain only file handles.
 #[tokio::test]
-async fn adaptive_replay_holds_reservation_until_unreserved_slice_drained() -> Result<()>
-{
+async fn adaptive_replay_spilled_trailing_after_reserved_prefix() -> Result<()> {
     let schema = left_schema_with_meta();
-    let big = make_batch(
+    let reserved = make_batch(
         &schema,
         &[Some(1), Some(2), Some(3), Some(4)],
         &[Some(10), Some(20), Some(30), Some(40)],
         64 * 1024,
     );
-    // Two zero-copy slices sharing the same backing buffer: first reserved in
-    // `batches`, second trailing in `unreserved`.
-    let slice0 = big.slice(0, 2);
-    let slice1 = big.slice(2, 2);
-    let tail_slice = big.slice(0, 1);
+    // Fresh backing buffers, deliberately larger than the room left after
+    // `reserved` so its retention spills.
+    let spilled = make_batch(
+        &schema,
+        &[Some(5), Some(6), Some(7), Some(8)],
+        &[Some(50), Some(60), Some(70), Some(80)],
+        64 * 1024,
+    );
+    let tail_slice = reserved.slice(0, 1);
 
-    let pool = Arc::new(PeakTrackingMemoryPool::new(16 * 1024 * 1024));
+    let charge_reserved = RecordBatchMemoryCounter::new().count_batch(&reserved);
+    let charge_spilled = RecordBatchMemoryCounter::new().count_batch(&spilled);
+    assert!(charge_reserved >= 200 * 1024);
+    assert!(charge_spilled >= 200 * 1024);
+
+    // Room for exactly the first (charged) batch: the trailing batch spills.
+    let pool_limit = charge_reserved + charge_spilled / 8;
+    let pool = Arc::new(PeakTrackingMemoryPool::new(pool_limit));
     let res = MemoryConsumer::new("HashJoinInput[0]")
         .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
-    let mut buf = SideBuf::new(res);
-    let b0_bytes = buf.push_batch(slice0)?;
-    buf.push_unreserved(slice1);
-    assert!(
-        b0_bytes >= 200 * 1024,
-        "first slice should charge whole shared buffer"
+    let mut buf = SideBuf::new(res, sidebuf_test_spiller(&schema));
+
+    let r0 = buf
+        .retain_batch(
+            reserved.clone(),
+            charge_reserved,
+            RetainMode::ReservedOrSpilled,
+        )
+        .await?;
+    assert_eq!(r0, charge_reserved);
+    assert_eq!(pool.reserved(), charge_reserved);
+
+    let r1 = buf
+        .retain_batch(
+            spilled.clone(),
+            charge_spilled,
+            RetainMode::ReservedOrSpilled,
+        )
+        .await?;
+    assert_eq!(
+        r1, charge_spilled,
+        "spilled trailing batch still reports its full incremental bytes"
     );
-    let shared_alloc = pool.reserved();
-    assert_eq!(shared_alloc, b0_bytes);
+    assert!(
+        matches!(buf.retained.back(), Some(RetainedBatch::Spilled(_))),
+        "trailing batch that does not fit must be retained as a spill file"
+    );
+    assert_eq!(
+        pool.reserved(),
+        charge_reserved,
+        "spilled trailing batch must not grow the reservation"
+    );
 
     let tail_gate = Arc::new(Notify::new());
     let tail = Box::pin(ScriptedStream::new(
-        schema,
+        Arc::clone(&schema),
         vec![Step::Wait(Arc::clone(&tail_gate)), Step::Batch(tail_slice)],
     ));
     let mut replay = ReplayStream::new(buf, tail);
 
-    // Reservation must stay live after yielding the reserved slice while the
-    // unreserved slice sharing its backing buffer is still buffered.
+    // The charged prefix batch is yielded first; since only the spilled
+    // trailing batch remains, the reservation is already released here.
     let first = replay.next().await.unwrap()?;
-    assert_eq!(first.num_rows(), 2);
-    assert!(
-        pool.reserved() > 0 && pool.reserved() >= shared_alloc,
-        "intermediate reserved {} dropped below shared allocation {}",
-        pool.reserved(),
-        shared_alloc
-    );
+    assert_eq!(first, reserved);
+    assert_eq!(pool.reserved(), 0);
 
-    // Release the prefix reservation once the final unreserved slice is yielded.
+    // The spilled trailing batch is decoded on demand after the prefix.
     let second = replay.next().await.unwrap()?;
-    assert_eq!(second.num_rows(), 2);
+    assert_eq!(second, spilled);
     assert_eq!(pool.reserved(), 0);
 
     tail_gate.notify_one();
@@ -3245,6 +3302,92 @@ async fn adaptive_replay_holds_reservation_until_unreserved_slice_drained() -> R
     assert_eq!(third.num_rows(), 1);
     assert!(replay.next().await.is_none());
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A failed or spilled retention must never commit the batch's buffer
+/// addresses into the side's `RecordBatchMemoryCounter`: later batches sharing
+/// those backing buffers must be charged in full, never silently under-
+/// charged (the failed/spilled batch is dropped, so its buffers are not
+/// actually retained).
+#[tokio::test]
+async fn adaptive_sidebuf_spilled_retention_never_leaks_counter_addresses() -> Result<()>
+{
+    let schema = left_schema_with_meta();
+    let batch_a = make_batch(
+        &schema,
+        &[Some(1), Some(2), Some(3), Some(4)],
+        &[Some(10), Some(20), Some(30), Some(40)],
+        2 * 1024,
+    );
+    let batch_b = make_batch(
+        &schema,
+        &[Some(5), Some(6), Some(7), Some(8)],
+        &[Some(50), Some(60), Some(70), Some(80)],
+        2 * 1024,
+    );
+    let charge_a = RecordBatchMemoryCounter::new().count_batch(&batch_a);
+    let charge_b = RecordBatchMemoryCounter::new().count_batch(&batch_b);
+    assert!(charge_a > 0 && charge_b > 0);
+
+    // Room for exactly `batch_a`: `batch_b` spills, and any later batch sharing
+    // `batch_b`'s backing buffers must be charged in full (not 0 incremental).
+    let pool = Arc::new(PeakTrackingMemoryPool::new(charge_a + charge_a / 8));
+    let res = MemoryConsumer::new("HashJoinInput[0]")
+        .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+    let mut buf = SideBuf::new(res, sidebuf_test_spiller(&schema));
+
+    let a_bytes = buf
+        .retain_batch(batch_a.clone(), charge_a, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(a_bytes, charge_a);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Reserved(_))
+    ));
+
+    // `batch_b` does not fit: it spills and its backing buffers are dropped.
+    let b_bytes = buf
+        .retain_batch(batch_b.clone(), charge_b, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(b_bytes, charge_b);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Spilled(_))
+    ));
+    assert_eq!(pool.reserved(), charge_a);
+    assert_eq!(buf.counter.memory_usage(), charge_a);
+
+    // A slice of the charged `batch_a` shares counted buffers: 0 incremental,
+    // appended charged (addresses were committed only on success).
+    let a_slice = batch_a.slice(0, 1);
+    let a_slice_bytes = buf
+        .retain_batch(a_slice, 0, RetainMode::ReservedOnly)
+        .await?;
+    assert_eq!(a_slice_bytes, 0);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Reserved(_))
+    ));
+
+    // A slice of the spilled `batch_b` shares UNCOUNTED buffers: it must be
+    // charged in full. Had the failed retention leaked `batch_b`'s addresses
+    // into the counter, this would silently under-charge as 0 and fit.
+    let b_slice = batch_b.slice(0, 1);
+    let b_slice_bytes = buf.counter.peek_batch(&b_slice);
+    let b_slice_bytes = buf
+        .retain_batch(b_slice, b_slice_bytes, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(
+        b_slice_bytes, charge_b,
+        "spilled batch's addresses must never leak into the counter"
+    );
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Spilled(_))
+    ));
+    assert_eq!(buf.counter.memory_usage(), charge_a);
+    assert_eq!(pool.reserved(), charge_a);
     Ok(())
 }
 
@@ -3326,6 +3469,54 @@ impl Stream for PendingOnceStream {
 #[cfg(not(feature = "force_hash_collisions"))]
 struct FlagWaker {
     woken: AtomicBool,
+}
+
+/// Waits up to `timeout` for a [`FlagWaker`] to be woken (an already-set
+/// flag returns immediately), as when a pending single-batch spill write
+/// resolves on the blocking pool and wakes the registered waker.
+#[cfg(not(feature = "force_hash_collisions"))]
+fn wait_flag_woken(flag: &FlagWaker, timeout: Duration) -> bool {
+    let deadline = datafusion_common::instant::Instant::now() + timeout;
+    while !flag.woken.load(Ordering::SeqCst) {
+        if datafusion_common::instant::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// Polls `s0` once, re-polling (bounded by `timeout`) while a pending
+/// single-batch spill write resolves on the blocking pool and wakes the
+/// registered waker: a stream parked on the coordinator phase watch instead
+/// stays pending once the bounded wait lapses.
+#[cfg(not(feature = "force_hash_collisions"))]
+fn poll_until_spill_write_resolves(
+    s0: &mut SendableRecordBatchStream,
+    flag_waker: &Arc<FlagWaker>,
+    cx: &mut Context<'_>,
+    timeout: Duration,
+) -> Poll<Option<Result<RecordBatch>>> {
+    let deadline = datafusion_common::instant::Instant::now() + timeout;
+    loop {
+        // Clear the wake flag BEFORE the poll that (re-)registers the waker,
+        // so a write resolving while the stream is pending cannot be missed.
+        flag_waker.woken.store(false, Ordering::SeqCst);
+        let poll = s0.poll_next_unpin(cx);
+        match poll {
+            Poll::Pending => {
+                if !wait_flag_woken(
+                    flag_waker,
+                    deadline.saturating_duration_since(
+                        datafusion_common::instant::Instant::now(),
+                    ),
+                ) {
+                    return Poll::Pending;
+                }
+            }
+            completed => return completed,
+        }
+    }
 }
 
 #[cfg(not(feature = "force_hash_collisions"))]
@@ -3790,7 +3981,6 @@ impl Stream for BlockingGatedPollStream {
     }
 }
 
-#[cfg(not(feature = "force_hash_collisions"))]
 fn collect_i32_column(batches: &[RecordBatch], name: &str) -> Vec<i32> {
     let mut vals = Vec::new();
     for batch in batches {
@@ -3807,13 +3997,37 @@ fn collect_i32_column(batches: &[RecordBatch], name: &str) -> Vec<i32> {
     vals
 }
 
+/// Materials and drives the in-flight late-left-batch-during-`ReleasingFilter`
+/// scenario: p0's second left batch returns from a gated in-flight poll after
+/// p1 already transitioned the coordinator to `ReleasingFilter`, so p0's
+/// batch is late and must be retained reserved-or-spilled without counting
+/// toward the sampling decision (never parked unreserved, never failing
+/// while the pool still has honest room).
 #[cfg(not(feature = "force_hash_collisions"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_and_replays_swap_right()
--> Result<()> {
+struct InflightLateLeftOutcome {
+    pool: Arc<PeakTrackingMemoryPool>,
+    join: HashJoinExec,
+    df: Arc<DynamicFilterPhysicalExpr>,
+    /// Pool reservation immediately before p0's in-flight batch returns.
+    reserved_before: usize,
+    /// Pool reservation immediately after p0's in-flight batch returns.
+    reserved_after: usize,
+    /// Whether p0's first poll parked pending (late batch retained) instead
+    /// of surfacing an error.
+    first_poll_pending: bool,
+    /// The terminal error surfaced by p0's first poll, if any.
+    first_poll_err: Option<DataFusionError>,
+    r0: Result<Vec<RecordBatch>>,
+    r1: Result<Vec<RecordBatch>>,
+}
+
+#[cfg(not(feature = "force_hash_collisions"))]
+async fn run_inflight_late_left_during_releasing_filter(
+    pool_limit: usize,
+    inflight_pad: usize,
+    disable_disk: bool,
+) -> Result<InflightLateLeftOutcome> {
     let p = 2;
-    let pool_limit = 512 * 1024;
-    let inflight_pad = 512 * 1024;
     let (l_schema, r_schema, on) = schemas_and_on()?;
 
     let p0_left_polls = Arc::new(AtomicUsize::new(0));
@@ -3833,8 +4047,8 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_a
             if part == 0 {
                 // Batch 0 is sampled & reserved during SampleLeft; batch 1 is
                 // returned from an in-flight poll after p1 transitions to
-                // ReleasingFilter (and is larger than the remaining pool);
-                // batch 2 remains in the left tail for SwapRight probe replay.
+                // ReleasingFilter; batch 2 remains in the left tail for
+                // SwapRight probe replay.
                 let items = VecDeque::from(vec![
                     make_batch(&ls, &[Some(key)], &[Some(100)], 16),
                     make_batch(&ls, &[Some(key)], &[Some(101)], inflight_pad),
@@ -3872,7 +4086,7 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_a
     )?;
 
     let pool = Arc::new(PeakTrackingMemoryPool::new(pool_limit));
-    let ctx = make_ctx(200 * 1024, 16, Some(Arc::clone(&pool)), true);
+    let ctx = make_ctx(200 * 1024, 16, Some(Arc::clone(&pool)), disable_disk);
     let s0 = join.execute(0, Arc::clone(&ctx))?;
     let s1 = join.execute(1, Arc::clone(&ctx))?;
 
@@ -3891,7 +4105,12 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_a
         });
         let waker = waker_ref(&flag_waker);
         let mut cx = Context::from_waker(&waker);
-        let poll = s0.poll_next_unpin(&mut cx);
+        let poll = poll_until_spill_write_resolves(
+            &mut s0,
+            &flag_waker,
+            &mut cx,
+            SPILL_WRITE_WAIT,
+        );
         (s0, poll, flag_waker)
     });
 
@@ -3905,7 +4124,7 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_a
     .unwrap();
     assert_eq!(coord.phase(), Phase::SampleLeft);
 
-    // Now drive p1 to trip the left cap and pause inside ReleasingFilter.
+    // Drive p1 to trip the left cap and pause inside ReleasingFilter.
     let t1 = SpawnedTask::spawn(common::collect(s1));
     SpawnedTask::spawn_blocking(move || {
         assert!(
@@ -3915,55 +4134,197 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_skips_reservation_a
     })
     .await
     .unwrap();
-
     assert_eq!(coord.phase(), Phase::ReleasingFilter);
     let reserved_before = pool.reserved();
-    assert!(
-        pool_limit - reserved_before < inflight_pad,
-        "in-flight batch ({inflight_pad}) must exceed remaining pool ({})",
-        pool_limit - reserved_before
-    );
 
     // Release p0's in-flight left batch while ReleasingFilter is active.
-    // p0 must NOT grow its reservation or fail with ResourcesExhausted; it must
-    // preserve the batch unreserved for replay and park in ReleasingFilter.
     drop(p0_allow_guard);
-    let (s0, poll, flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s0_poll)
+    let (s0, poll, _flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s0_poll)
         .await
         .expect("p0 in-flight poll timed out")
         .unwrap();
-    assert!(
-        poll.is_pending(),
-        "expected p0 to park in ReleasingFilter, got {poll:?}"
+    let first_poll_pending = poll.is_pending();
+    let first_poll_err = match poll {
+        Poll::Ready(Some(Err(err))) => Some(err),
+        _ => None,
+    };
+    let reserved_after = pool.reserved();
+    assert_eq!(
+        p0_left_polls.load(Ordering::SeqCst),
+        2,
+        "p0 must have polled its gated left batch exactly once more"
     );
-    assert!(!flag_waker.woken.load(Ordering::SeqCst));
-    assert_eq!(pool.reserved(), reserved_before);
-    assert_eq!(p0_left_polls.load(Ordering::SeqCst), 2);
 
-    // Resume filter release and verify SwapRight replays batch 0 (reserved),
-    // batch 1 (unreserved in-flight), and batch 2 (tail) in exact order.
+    // Resume filter release and finish both partitions.
     let t0 = SpawnedTask::spawn(common::collect(s0));
     drop(filter_release_guard);
     let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
-        let a = t0.await.unwrap()?;
-        let b = t1.await.unwrap()?;
-        Ok::<_, DataFusionError>((a, b))
+        let a = t0.await.unwrap();
+        let b = t1.await.unwrap();
+        (a, b)
     })
     .await
-    .expect("in-flight ReleasingFilter SwapRight test timed out")?;
+    .expect("in-flight ReleasingFilter test timed out");
 
-    assert!(is_filter_complete(&df));
-    assert!(is_literal_true(&df.current()?));
+    Ok(InflightLateLeftOutcome {
+        pool,
+        join,
+        df,
+        reserved_before,
+        reserved_after,
+        first_poll_pending,
+        first_poll_err,
+        r0,
+        r1,
+    })
+}
+
+/// Late in-flight left batch with enough pool room: appended charged to the
+/// replay reservation (accounted, but excluded from decision totals and
+/// sampled metrics) and replayed in exact order on SwapRight.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_inflight_left_poll_during_releasing_filter_reserves_and_replays_swap_right()
+-> Result<()> {
+    let inflight_pad = 512 * 1024;
+    let out = run_inflight_late_left_during_releasing_filter(
+        4 * 1024 * 1024,
+        inflight_pad,
+        true,
+    )
+    .await?;
+
+    assert!(
+        out.first_poll_pending,
+        "expected p0 to park in ReleasingFilter, got err {:?}",
+        out.first_poll_err
+    );
+    assert!(
+        out.reserved_after >= out.reserved_before + inflight_pad,
+        "late left batch must be charged to the replay reservation ({} -> {})",
+        out.reserved_before,
+        out.reserved_after
+    );
+    // The late batch is excluded from the sampling decision and metrics: only
+    // the two in-phase batches count, which is exactly what was reserved
+    // before the late batch arrived.
+    let metrics = out.join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+        out.reserved_before
+    );
+
+    let r0 = out.r0?;
+    let r1 = out.r1?;
+    assert!(is_filter_complete(&out.df));
+    assert!(is_literal_true(&out.df.current()?));
     assert_eq!(collect_i32_column(&r0, "lv"), vec![100, 101, 102]);
     assert_eq!(collect_i32_column(&r1, "lv"), vec![200]);
-    assert!(pool.peak_reserved() <= pool_limit);
-    assert_eq!(pool.reserved(), 0);
-    let metrics = join.metrics().unwrap();
+    assert!(out.pool.peak_reserved() <= 4 * 1024 * 1024);
+    assert_eq!(out.pool.reserved(), 0);
     assert_eq!(
         metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
         1
     );
-    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), p);
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 2);
+    Ok(())
+}
+
+/// Late in-flight left batch in a tight pool with disk enabled: written to a
+/// single-batch spill file outside the coordinator lock (never parked
+/// unreserved), decoded back in exact replay order on SwapRight, and the final
+/// reservation returns to zero.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_inflight_left_poll_during_releasing_filter_spills_and_replays_swap_right()
+-> Result<()> {
+    let pool_limit = 512 * 1024;
+    let inflight_pad = 512 * 1024;
+    let out =
+        run_inflight_late_left_during_releasing_filter(pool_limit, inflight_pad, false)
+            .await?;
+
+    assert!(
+        pool_limit - out.reserved_before < inflight_pad,
+        "in-flight batch ({inflight_pad}) must exceed remaining pool ({})",
+        pool_limit - out.reserved_before
+    );
+    assert!(
+        out.first_poll_pending,
+        "expected p0 to park in ReleasingFilter, got err {:?}",
+        out.first_poll_err
+    );
+    assert_eq!(
+        out.reserved_after, out.reserved_before,
+        "spilled trailing batch must not grow the reservation"
+    );
+    // The spilled late batch is excluded from decision totals and metrics.
+    let metrics = out.join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+        out.reserved_before
+    );
+    assert!(
+        metrics.spill_count().unwrap_or(0) >= 1,
+        "late in-flight batch must spill in a tight pool"
+    );
+
+    let r0 = out.r0?;
+    let r1 = out.r1?;
+    assert!(is_filter_complete(&out.df));
+    assert!(is_literal_true(&out.df.current()?));
+    // Reserved batch 0, spilled batch 1 (decoded), and tail batch 2 replay in
+    // exact order.
+    assert_eq!(collect_i32_column(&r0, "lv"), vec![100, 101, 102]);
+    assert_eq!(collect_i32_column(&r1, "lv"), vec![200]);
+    assert!(out.pool.peak_reserved() <= pool_limit);
+    assert_eq!(out.pool.reserved(), 0);
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
+        1
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 2);
+    Ok(())
+}
+
+/// Late in-flight left batch in a tight pool with the disk manager disabled:
+/// there is no honest way to retain it, so the join fails with a clean
+/// resource error naming the spill attempt instead of parking the batch
+/// off the books, and the sibling partition still completes.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_inflight_left_poll_during_releasing_filter_without_disk_fails_cleanly()
+-> Result<()> {
+    let pool_limit = 512 * 1024;
+    let inflight_pad = 512 * 1024;
+    let out =
+        run_inflight_late_left_during_releasing_filter(pool_limit, inflight_pad, true)
+            .await?;
+
+    assert!(
+        pool_limit - out.reserved_before < inflight_pad,
+        "in-flight batch ({inflight_pad}) must exceed remaining pool ({})",
+        pool_limit - out.reserved_before
+    );
+    assert!(!out.first_poll_pending);
+    let err = out
+        .first_poll_err
+        .expect("expected a terminal error without disk");
+    assert!(
+        err.to_string().contains("DiskManager is disabled"),
+        "expected clean disk-disabled resource error, got: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("HashJoinExec adaptive sampling spill"),
+        "error should name the trailing-batch spill attempt, got: {err}"
+    );
+
+    // The sibling partition completes after the errored partition abandons.
+    let r1 = out.r1?;
+    assert_eq!(collect_i32_column(&r1, "lv"), vec![200]);
+    drop(out.join);
+    assert_pool_returns_to_zero(&out.pool).await;
     Ok(())
 }
 
@@ -4047,7 +4408,12 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_l
         });
         let waker = waker_ref(&flag_waker);
         let mut cx = Context::from_waker(&waker);
-        let poll = s0.poll_next_unpin(&mut cx);
+        let poll = poll_until_spill_write_resolves(
+            &mut s0,
+            &flag_waker,
+            &mut cx,
+            SPILL_WRITE_WAIT,
+        );
         (s0, poll, flag_waker)
     });
 
@@ -4080,7 +4446,15 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_l
         .unwrap();
     assert!(poll.is_pending());
     assert!(!flag_waker.woken.load(Ordering::SeqCst));
-    assert_eq!(pool.reserved(), reserved_before);
+    // The late in-flight batch fits the pool, so it is retained charged to
+    // the replay reservation (excluded from decision totals and metrics, but
+    // never parked unreserved).
+    assert!(
+        pool.reserved() >= reserved_before + inflight_pad,
+        "late in-flight batch must be charged ({} -> {})",
+        reserved_before,
+        pool.reserved()
+    );
     assert_eq!(p0_left_polls.load(Ordering::SeqCst), 2);
 
     let t0 = SpawnedTask::spawn(common::collect(s0));
@@ -4316,5 +4690,1497 @@ async fn adaptive_gate_negatives_take_stock_path_with_zero_adaptive_metrics() ->
         assert_no_adaptive_metrics(&join.metrics().unwrap());
     }
 
+    Ok(())
+}
+
+/// An oversized crossing probe batch must fall back to the planned build
+/// side instead of failing its reservation.
+///
+/// With a 128 KiB pool, a 16 KiB threshold, a 32 KiB left, and a 576 KiB first
+/// probe batch, the coordinator evaluates the prospective join-wide probe
+/// totals (this batch's incremental unique backing bytes, row charge, and
+/// batch count) under its lock BEFORE any reservation attempt, so it publishes
+/// `KeepLeft(RightCrossed)` first; a failing reservation can never preempt the
+/// fallback decision. The crossing batch is then retained by spilling just
+/// that batch (disk enabled) and replayed as probe input on demand, keeping
+/// the join's reservations within the tight pool.
+#[tokio::test]
+async fn adaptive_probe_batch_larger_than_budget_falls_back() -> Result<()> {
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    let left_batches = vec![make_batch(&l_schema, &[Some(1)], &[Some(10)], 32 * 1024)];
+    let right_batches = vec![make_batch(&r_schema, &[Some(1)], &[Some(20)], 576 * 1024)];
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(128 * 1024));
+    let (stock_out, adapt_out, adapt_join, adapt_df) = run_stock_vs_adaptive(
+        || {
+            build_direct_partitioned_join(
+                make_single_partition_src(Arc::clone(&l_schema), left_batches.clone()),
+                make_single_partition_src(Arc::clone(&r_schema), right_batches.clone()),
+                on.clone(),
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )
+        },
+        1,
+        16,
+        make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false),
+    )
+    .await?;
+
+    // Stock-equivalent rows.
+    assert_eq!(
+        batches_to_sort_string(&stock_out),
+        batches_to_sort_string(&adapt_out),
+        "crossing probe batch must fall back to the planned build side with stock output"
+    );
+    assert_eq!(stock_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+
+    let metrics = adapt_join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_right_crossed"),
+        1,
+        "the oversized probe batch must publish RightCrossed before reserving"
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 1);
+    // The crossing batch is excluded from sampled metrics (it forced the
+    // fallback, it did not complete a sample) and retained via a spill file.
+    assert_eq!(metric_sum(&metrics, "adaptive_sampled_right_bytes"), 0);
+    assert!(
+        metrics.spill_count().unwrap_or(0) >= 1,
+        "the 576 KiB crossing batch cannot fit the 128 KiB pool, so it must spill"
+    );
+
+    assert!(
+        pool.peak_reserved() <= 128 * 1024,
+        "peak reservation {} must stay within the 128 KiB pool",
+        pool.peak_reserved()
+    );
+    assert!(is_filter_complete(&adapt_df));
+    assert!(is_literal_true(&adapt_df.current()?));
+    drop(adapt_join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// With the disk manager disabled, a crossing probe batch that cannot be
+/// retained makes the join return a clean resource error naming the spill
+/// attempt instead of parking the batch off the books (and instead of failing
+/// the reservation before the fallback decision could be published).
+#[tokio::test]
+async fn adaptive_probe_batch_larger_than_budget_without_disk_fails_cleanly() -> Result<()>
+{
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    let left_batches = vec![make_batch(&l_schema, &[Some(1)], &[Some(10)], 32 * 1024)];
+    let right_batches = vec![make_batch(&r_schema, &[Some(1)], &[Some(20)], 576 * 1024)];
+
+    let (join, df) = build_direct_partitioned_join(
+        make_single_partition_src(Arc::clone(&l_schema), left_batches),
+        make_single_partition_src(Arc::clone(&r_schema), right_batches),
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(128 * 1024));
+    let err = execute_all_partitions(
+        &join,
+        1,
+        make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), true),
+    )
+    .await
+    .expect_err("crossing probe batch without disk must fail cleanly");
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("HashJoinExec adaptive sampling spill"),
+        "error should name the trailing-batch spill attempt, got: {err_str}"
+    );
+    assert!(
+        err_str.contains("DiskManager is disabled"),
+        "expected clean disk-disabled resource error, got: {err_str}"
+    );
+
+    // The fallback decision was still published before the failed retention.
+    assert_eq!(
+        metric_sum(
+            &join.metrics().unwrap(),
+            "adaptive_decision_reason_right_crossed"
+        ),
+        1
+    );
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    assert!(is_filter_complete(&df));
+    assert!(is_literal_true(&df.current()?));
+    Ok(())
+}
+
+/// 65 one-row left batches against a single 8,192-row right batch. The 65th
+/// left batch trips only the internal batch-count guard (64 * P) while left
+/// retained bytes are far below the threshold, so the join must keep the
+/// (much smaller) planned build side immediately instead of sampling the right
+/// side and swapping onto the 8,192-row build.
+#[tokio::test]
+async fn adaptive_tiny_batches_keep_the_smaller_build() -> Result<()> {
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // 65 one-row left batches (bytes far below the 1 MiB threshold).
+    let left_batches: Vec<RecordBatch> = (0..65)
+        .map(|i| make_batch(&l_schema, &[Some(1)], &[Some(i)], 4))
+        .collect();
+    // One 8,192-row right batch whose effective bytes (~74 KiB raw + 8,192
+    // rows * 16 B hash-entry estimate ~= 202 KiB) would fit the probe budget:
+    // treating a count-guard crossing as evidence that the probe side is
+    // smaller would swap onto this 8,192-row build side.
+    let right_keys: Vec<Option<i32>> = (0..8192)
+        .map(|i| {
+            if i % 100 == 0 {
+                Some(1)
+            } else {
+                Some(1000 + i)
+            }
+        })
+        .collect();
+    let right_vals: Vec<Option<i32>> = (0..8192).map(Some).collect();
+    let right_batches = vec![make_batch(&r_schema, &right_keys, &right_vals, 1)];
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(1024 * 1024));
+    let (stock_out, adapt_out, adapt_join, adapt_df) = run_stock_vs_adaptive(
+        || {
+            build_direct_partitioned_join(
+                make_single_partition_src(Arc::clone(&l_schema), left_batches.clone()),
+                make_single_partition_src(Arc::clone(&r_schema), right_batches.clone()),
+                on.clone(),
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )
+        },
+        1,
+        8192,
+        make_ctx(1024 * 1024, 8192, Some(Arc::clone(&pool)), false),
+    )
+    .await?;
+
+    assert_eq!(
+        batches_to_sort_string(&stock_out),
+        batches_to_sort_string(&adapt_out),
+        "count-only guard must keep the planned build side with stock output"
+    );
+    let expected_rows: usize = 65 * 82;
+    assert_eq!(
+        stock_out.iter().map(|b| b.num_rows()).sum::<usize>(),
+        expected_rows
+    );
+
+    let metrics = adapt_join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_left_guard_reached"),
+        1,
+        "count-only guard must decide KeepLeft(LeftGuardReached)"
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
+    assert_eq!(metric_sum(&metrics, "adaptive_sampled_right_bytes"), 0);
+
+    // The dynamic filter was never released: it completes with real left
+    // bounds instead of being discharged to `lit(true)`.
+    assert!(is_filter_complete(&adapt_df));
+    assert!(
+        !is_literal_true(&adapt_df.current()?),
+        "LeftGuardReached must keep the live dynamic filter"
+    );
+
+    // The planned 65-row build keeps the peak reservation tiny: swapping
+    // onto the 8,192-row build instead would have reserved well over 128 KiB.
+    assert!(
+        pool.peak_reserved() < 128 * 1024,
+        "peak reservation {} must stay tiny for the 65-row build",
+        pool.peak_reserved()
+    );
+    drop(adapt_join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// Row-count-only guard: 63 left batches of 17 rows cross only the internal
+/// row guard (64 * P * batch_size = 1,024) while
+/// retained bytes stay below the threshold. The join must keep the planned
+/// build side without ever polling the right side during sampling: the right
+/// leaf's first poll observes a completed, selective dynamic filter (bounds
+/// are only reported after the build), proving no probe poll preceded the
+/// build.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test]
+async fn adaptive_row_count_guard_keeps_left_without_polling_right() -> Result<()> {
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+    let dyn_filter = new_dyn_filter(&on);
+
+    let left_batches: Vec<RecordBatch> = (0..63)
+        .map(|_| {
+            make_batch(
+                &l_schema,
+                &[Some(1); 17],
+                &(0..17).map(Some).collect::<Vec<_>>(),
+                4,
+            )
+        })
+        .collect();
+
+    let scan_polls = Arc::new(AtomicUsize::new(0));
+    let filter_complete_at_first_poll = Arc::new(AtomicBool::new(false));
+    let filter_selective_at_first_poll = Arc::new(AtomicBool::new(false));
+
+    let left_plan = make_single_partition_src(Arc::clone(&l_schema), left_batches);
+    let rs = Arc::clone(&r_schema);
+    let scan_polls_cl = Arc::clone(&scan_polls);
+    let df_check = Arc::clone(&dyn_filter);
+    let complete_flag = Arc::clone(&filter_complete_at_first_poll);
+    let selective_flag = Arc::clone(&filter_selective_at_first_poll);
+    let right_leaf = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], 1),
+        move |_, _| {
+            let df_inner = Arc::clone(&df_check);
+            let complete_inner = Arc::clone(&complete_flag);
+            let selective_inner = Arc::clone(&selective_flag);
+            let cb = Arc::new(move || {
+                complete_inner.store(is_filter_complete(&df_inner), Ordering::SeqCst);
+                let expr = df_inner.current().unwrap();
+                selective_inner.store(!is_literal_true(&expr), Ordering::SeqCst);
+            });
+            Ok(Box::pin(
+                VecStream::new(
+                    Arc::clone(&rs),
+                    vec![Ok(make_batch(&rs, &[Some(1)], &[Some(100)], 16))],
+                )
+                .with_poll_counter(Arc::clone(&scan_polls_cl))
+                .with_on_first_poll(cb),
+            ))
+        },
+    ));
+    let join = wire_join(
+        left_plan,
+        right_leaf,
+        &dyn_filter,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+        PartitionMode::Partitioned,
+        false,
+    )?;
+
+    let out =
+        execute_all_partitions(&join, 1, make_ctx(1024 * 1024, 16, None, false)).await?;
+    // 1,071 build rows x 1 matching probe row.
+    assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), 1071);
+    assert!(scan_polls.load(Ordering::SeqCst) > 0);
+    assert!(
+        filter_complete_at_first_poll.load(Ordering::SeqCst),
+        "right leaf must not be polled before the (post-build) filter completes"
+    );
+    assert!(
+        filter_selective_at_first_poll.load(Ordering::SeqCst),
+        "dynamic filter must be selective (not literal true) at the first scan poll"
+    );
+
+    let metrics = join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_left_guard_reached"),
+        1
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
+    assert!(is_filter_complete(&dyn_filter));
+    assert!(!is_literal_true(&dyn_filter.current()?));
+    Ok(())
+}
+
+/// Byte precedence: when the byte threshold and
+/// the batch-count guard trip on the same left batch (the 65th batch, whose
+/// padding also pushes retained bytes over the 1 MiB threshold), the byte
+/// overflow wins: the join still releases the filter, samples the probe side,
+/// and swaps so the genuinely large build side does not stay as build.
+#[tokio::test]
+async fn adaptive_simultaneous_byte_and_count_overflow_still_swaps() -> Result<()> {
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // 64 tiny batches (bytes stay below the 1 MiB threshold), then a 65th
+    // batch that crosses BOTH the byte threshold and the 64-batch guard.
+    let mut left_batches: Vec<RecordBatch> = (0..64)
+        .map(|i| make_batch(&l_schema, &[Some(1)], &[Some(i)], 2))
+        .collect();
+    left_batches.push(make_batch(&l_schema, &[Some(1)], &[Some(999)], 1024 * 1024));
+    let right_batches = vec![make_batch(&r_schema, &[Some(1)], &[Some(20)], 16)];
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(8 * 1024 * 1024));
+    let (stock_out, adapt_out, adapt_join, adapt_df) = run_stock_vs_adaptive(
+        || {
+            build_direct_partitioned_join(
+                make_single_partition_src(Arc::clone(&l_schema), left_batches.clone()),
+                make_single_partition_src(Arc::clone(&r_schema), right_batches.clone()),
+                on.clone(),
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )
+        },
+        1,
+        16,
+        make_ctx(1024 * 1024, 16, Some(Arc::clone(&pool)), false),
+    )
+    .await?;
+
+    assert_eq!(
+        batches_to_sort_string(&stock_out),
+        batches_to_sort_string(&adapt_out),
+        "simultaneous byte + count crossing must still swap with stock output"
+    );
+    let metrics = adapt_join.metrics().unwrap();
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 1);
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
+        1
+    );
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_left_guard_reached"),
+        0,
+        "byte overflow must take precedence over the count guard"
+    );
+    assert!(is_filter_complete(&adapt_df));
+    assert!(is_literal_true(&adapt_df.current()?));
+    drop(adapt_join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// Bounded wait until the coordinator reaches a phase accepted by `accept`,
+/// panicking with `label` otherwise.
+#[cfg(not(feature = "force_hash_collisions"))]
+async fn wait_for_coordinator_phase(
+    coord: &Arc<AdaptiveBuildCoordinator>,
+    label: &str,
+    accept: impl Fn(Phase) -> bool,
+) {
+    for _ in 0..3000 {
+        if accept(coord.phase()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "{label} not reached within {TEST_TIMEOUT:?}, phase = {:?}",
+        coord.phase()
+    );
+}
+
+/// A late right batch forced to interleave AFTER `KeepLeft(RightCrossed)` is
+/// decided. p0's first right poll parks
+/// in-flight behind a gate; only once that poll is provably in flight does
+/// p1's right batch return and cross the probe budget, publishing the
+/// `KeepLeft` fallback. When p0's in-flight batch then returns, it must be
+/// retained by the same reserved-or-spilled trailing path (here: 800 KiB
+/// against a 768 KiB pool, so it spills), never failing or parking off the
+/// books, and it must replay as probe input in exact order.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_late_right_after_keep_left_spills_oversized_batch() -> Result<()> {
+    let p = 2;
+    let cap = 200 * 1024;
+    let pool_limit = 768 * 1024;
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    let p0_right_entered = TestGate::new();
+    let p0_right_allow = TestGate::new();
+    let p0_right_allow_guard = GateReleaseGuard(Arc::clone(&p0_right_allow));
+    let p0_right_polls = Arc::new(AtomicUsize::new(0));
+    // Fired (from a blocking watcher) once p0's right poll is provably
+    // in flight, releasing p1's crossing batch strictly afterwards.
+    let p1_right_go = Arc::new(Notify::new());
+
+    let ls = Arc::clone(&l_schema);
+    let left_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&l_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            // p0 stays under the cap; p1's 256 KiB batch crosses it and makes
+            // p1 the filter releaser.
+            let pad = if part == 0 { 16 } else { 256 * 1024 };
+            Ok(Box::pin(VecStream::new(
+                Arc::clone(&ls),
+                vec![Ok(make_batch(
+                    &ls,
+                    &[Some(key)],
+                    &[Some((part as i32 + 1) * 100)],
+                    pad,
+                ))],
+            )))
+        },
+    ));
+    let p0_right_polls_cl = Arc::clone(&p0_right_polls);
+    let p0_right_entered_cl = Arc::clone(&p0_right_entered);
+    let p0_right_allow_cl = Arc::clone(&p0_right_allow);
+    let p1_right_go_cl = Arc::clone(&p1_right_go);
+    let rs = Arc::clone(&r_schema);
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // p0's right batch (800 KiB) is held in an in-flight poll
+                // behind a gate; it is larger than the entire pool, so once it
+                // returns after the decision it can only spill.
+                Ok(Box::pin(BlockingGatedPollStream {
+                    schema: Arc::clone(&rs),
+                    items: VecDeque::from(vec![make_batch(
+                        &rs,
+                        &[Some(key)],
+                        &[Some(300)],
+                        800 * 1024,
+                    )]),
+                    polls: Arc::clone(&p0_right_polls_cl),
+                    gate_on_poll: 0,
+                    entered: Arc::clone(&p0_right_entered_cl),
+                    allow: Arc::clone(&p0_right_allow_cl),
+                }))
+            } else {
+                // p1's right batch (240 KiB + hash estimate) crosses the
+                // 200 KiB probe budget; it is released strictly after p0's
+                // right poll is in flight so p1 decides `KeepLeft(RightCrossed)`
+                // while p0's batch is still in flight.
+                Ok(Box::pin(ScriptedStream::new(
+                    Arc::clone(&rs),
+                    vec![
+                        Step::Wait(Arc::clone(&p1_right_go_cl)),
+                        Step::Batch(make_batch(
+                            &rs,
+                            &[Some(key)],
+                            &[Some(300)],
+                            240 * 1024,
+                        )),
+                    ],
+                )))
+            }
+        },
+    ));
+
+    let (join, df) = build_direct_partitioned_join(
+        left_plan,
+        right_plan,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(pool_limit));
+    let ctx = make_ctx(cap, 16, Some(Arc::clone(&pool)), false);
+    let s0 = join.execute(0, Arc::clone(&ctx))?;
+    let s1 = join.execute(1, Arc::clone(&ctx))?;
+
+    let coord = join
+        .adaptive_coordinator_for_test()
+        .expect("adaptive coordinator should exist");
+    let (filter_entered, filter_release_guard) =
+        install_filter_release_pause(&coord, GATE_TIMEOUT);
+
+    let t0 = SpawnedTask::spawn(common::collect(s0));
+    let t1 = SpawnedTask::spawn(common::collect(s1));
+
+    // p1 crosses the left cap and pauses before discharging the filter;
+    // releasing the watcher publishes SampleRight, after which p0's stream
+    // wakes (whenever the scheduler gets to it) and enters its gated
+    // in-flight right poll.
+    SpawnedTask::spawn_blocking(move || {
+        let _release_guard = filter_release_guard;
+        assert!(
+            filter_entered.wait_timeout(GATE_TIMEOUT),
+            "releaser never reached pre-release hook within timeout"
+        );
+    })
+    .await
+    .unwrap();
+
+    // Once p0's right poll is provably in flight, release p1's crossing batch
+    // strictly afterwards: p1 publishes KeepLeft(RightCrossed) before any
+    // reservation attempt and retains its crossing batch charged (240 KiB
+    // fits the remaining pool).
+    let p0_right_entered_w = Arc::clone(&p0_right_entered);
+    let p1_right_go_w = Arc::clone(&p1_right_go);
+    SpawnedTask::spawn_blocking(move || {
+        assert!(
+            p0_right_entered_w.wait_timeout(GATE_TIMEOUT),
+            "p0 never entered in-flight right poll within timeout"
+        );
+        p1_right_go_w.notify_one();
+    })
+    .await
+    .unwrap();
+    assert!(p0_right_polls.load(Ordering::SeqCst) >= 1);
+
+    wait_for_coordinator_phase(&coord, "RightCrossed decision", |ph| {
+        ph == Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
+    })
+    .await;
+
+    // Release p0's in-flight right poll AFTER the decision: the late right
+    // batch (800 KiB vs the 768 KiB pool) must spill, never fail and never
+    // park off the books.
+    drop(p0_right_allow_guard);
+
+    let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
+        let a = t0.await.unwrap();
+        let b = t1.await.unwrap();
+        (a, b)
+    })
+    .await
+    .expect("late-right-after-KeepLeft test timed out");
+    let r0 = r0?;
+    let r1 = r1?;
+
+    // Exact stock parity per partition: one build row joins one probe row.
+    assert_eq!(collect_i32_column(&r0, "lv"), vec![100]);
+    assert_eq!(collect_i32_column(&r1, "lv"), vec![200]);
+    assert_eq!(collect_i32_column(&r0, "rv"), vec![300]);
+    assert_eq!(collect_i32_column(&r1, "rv"), vec![300]);
+
+    let metrics = join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_right_crossed"),
+        1
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    // Both right batches (p1's crossing winner and p0's late sibling) are
+    // excluded from the sampling metrics.
+    assert_eq!(metric_sum(&metrics, "adaptive_sampled_right_bytes"), 0);
+    assert!(
+        metrics.spill_count().unwrap_or(0) >= 1,
+        "p0's late right batch must spill against the tight pool"
+    );
+    assert!(pool.peak_reserved() <= pool_limit);
+    assert!(is_filter_complete(&df));
+    assert!(is_literal_true(&df.current()?));
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// A late left batch forced to interleave after `KeepLeft(LeftGuardReached)`
+/// is decided (p1's final batch trips the join-wide batch-count guard while
+/// p0's second left poll is parked in-flight). The
+/// late batch must be retained charged (it fits) and transferred into the
+/// build prefix without double-charging, and the join must keep its live
+/// dynamic filter (never released, never polling right during sampling).
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_late_left_after_guard_transfers_into_build_prefix() -> Result<()> {
+    let p = 2;
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    let p0_left_polls = Arc::new(AtomicUsize::new(0));
+    let p0_poll_entered = TestGate::new();
+    let p0_allow_return = TestGate::new();
+    let p0_allow_guard = GateReleaseGuard(Arc::clone(&p0_allow_return));
+
+    let p0_left_polls_cl = Arc::clone(&p0_left_polls);
+    let p0_poll_entered_cl = Arc::clone(&p0_poll_entered);
+    let p0_allow_return_cl = Arc::clone(&p0_allow_return);
+    let ls = Arc::clone(&l_schema);
+    let left_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&l_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // Batch 0 sampled in-phase; batch 1 returned from an in-flight
+                // poll after p1's 65th batch trips the count guard; batch 2
+                // remains in the build tail.
+                let items = VecDeque::from(vec![
+                    make_batch(&ls, &[Some(key)], &[Some(100)], 16),
+                    make_batch(&ls, &[Some(key)], &[Some(101)], 16),
+                    make_batch(&ls, &[Some(key)], &[Some(102)], 16),
+                ]);
+                Ok(Box::pin(BlockingGatedPollStream {
+                    schema: Arc::clone(&ls),
+                    items,
+                    polls: Arc::clone(&p0_left_polls_cl),
+                    gate_on_poll: 1,
+                    entered: Arc::clone(&p0_poll_entered_cl),
+                    allow: Arc::clone(&p0_allow_return_cl),
+                }))
+            } else {
+                // 128 one-row batches: with p0's already-sampled batch the
+                // join-wide batch count reaches 129 > 64 * P = 128 while
+                // retained bytes stay far below the threshold.
+                let items: Vec<Result<RecordBatch>> = (0..128)
+                    .map(|i| Ok(make_batch(&ls, &[Some(key)], &[Some(200 + i)], 16)))
+                    .collect();
+                Ok(Box::pin(VecStream::new(Arc::clone(&ls), items)))
+            }
+        },
+    ));
+    let right_plan = vec_plan(Arc::clone(&r_schema), &on[0].1, p, move |part, rs| {
+        let key = key_for_partition(part, p);
+        vec![Ok(make_batch(rs, &[Some(key)], &[Some(300)], 16))]
+    });
+
+    let (join, df) = build_direct_partitioned_join(
+        left_plan,
+        right_plan,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(1024 * 1024));
+    let ctx = make_ctx(1024 * 1024, 16, Some(Arc::clone(&pool)), false);
+    let s0 = join.execute(0, Arc::clone(&ctx))?;
+    let s1 = join.execute(1, Arc::clone(&ctx))?;
+
+    let coord = join
+        .adaptive_coordinator_for_test()
+        .expect("adaptive coordinator should exist");
+
+    // Start p0: samples batch 0 and parks inside the gated in-flight left poll.
+    let s0_poll = SpawnedTask::spawn_blocking(move || {
+        let mut s0 = s0;
+        let flag_waker = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let waker = waker_ref(&flag_waker);
+        let mut cx = Context::from_waker(&waker);
+        let poll = s0.poll_next_unpin(&mut cx);
+        (s0, poll, flag_waker)
+    });
+    SpawnedTask::spawn_blocking(move || {
+        assert!(
+            p0_poll_entered.wait_timeout(GATE_TIMEOUT),
+            "p0 never entered in-flight left poll within timeout"
+        );
+    })
+    .await
+    .unwrap();
+
+    // Drive p1 through its 128 batches: the last one trips the count-only
+    // guard (join-wide batch count 129 > 64 * P) and decides
+    // KeepLeft(LeftGuardReached) while p0's poll is still in-flight.
+    let t1 = SpawnedTask::spawn(common::collect(s1));
+    wait_for_coordinator_phase(&coord, "LeftGuardReached decision", |ph| {
+        ph == Phase::Decided(Decision::KeepLeft(Reason::LeftGuardReached))
+    })
+    .await;
+    assert!(!coord.is_filter_released());
+
+    // Release p0's in-flight left batch: it is late (phase already decided)
+    // and must be retained charged for exact-order replay into the build.
+    drop(p0_allow_guard);
+    let (s0, first_poll, _flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s0_poll)
+        .await
+        .expect("p0 in-flight poll timed out")
+        .unwrap();
+    // The gated left poll fired (b0 plus the gated late batch); later polls
+    // may already have drained the build tail within the same poll_next.
+    // (The late batch's charge cannot be asserted via a pool delta here: the
+    // same poll can complete p0's build and bounds report, letting sibling
+    // p1 finish and free its reservations before this point.)
+    assert!(p0_left_polls.load(Ordering::SeqCst) >= 2);
+    assert!(
+        pool.reserved() > 0,
+        "late left batch must be retained, not dropped"
+    );
+    // The same poll may already drive the build, probe, and first output
+    // batch (nothing parks it); keep that batch for the collected output.
+    let first_batch = match first_poll {
+        Poll::Ready(Some(Ok(batch))) => Some(batch),
+        Poll::Ready(Some(Err(err))) => return Err(err),
+        _ => None,
+    };
+
+    let t0 = SpawnedTask::spawn(common::collect(s0));
+    let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
+        let a = t0.await.unwrap()?;
+        let b = t1.await.unwrap()?;
+        Ok::<_, DataFusionError>((a, b))
+    })
+    .await
+    .expect("late-left-after-guard test timed out")?;
+    let mut r0 = r0;
+    if let Some(batch) = first_batch {
+        r0.insert(0, batch);
+    }
+
+    // The late batch reached the build (all three p0 batches present) and
+    // all 128 p1 batches built cleanly.
+    let mut p0_vals = collect_i32_column(&r0, "lv");
+    p0_vals.sort();
+    assert_eq!(p0_vals, vec![100, 101, 102]);
+    let mut p1_vals = collect_i32_column(&r1, "lv");
+    p1_vals.sort();
+    assert_eq!(p1_vals, (200..328).collect::<Vec<_>>());
+
+    let metrics = join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_left_guard_reached"),
+        1
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
+    // The guard decision kept the live dynamic filter: it completes with real
+    // bounds instead of being discharged to lit(true).
+    assert!(is_filter_complete(&df));
+    assert!(!is_literal_true(&df.current()?));
+    assert_eq!(pool.reserved(), 0);
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+/// Backing allocation whose destruction is observable: it proves the real
+/// backing bytes of a spilled batch were freed, not merely the array wrapper
+/// (a cloned Arrow `Buffer` could otherwise keep the same allocation alive
+/// long after the original `StringArray` died).
+struct TrackedAllocation {
+    /// The tracked memory region; freed when this owner (and thus every
+    /// `Buffer` sharing it) is dropped.
+    bytes: Box<[u8]>,
+    /// Set once the allocation owner is destroyed.
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for TrackedAllocation {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Builds a one-row batch whose `pad` column's value buffer is the tracked
+/// allocation, so observing the owner's destruction proves the backing bytes
+/// themselves were released.
+fn make_tracked_pad_batch(
+    r_schema: &SchemaRef,
+    dropped: &Arc<AtomicBool>,
+) -> Result<RecordBatch> {
+    let pad_len = 576 * 1024;
+    let alloc = TrackedAllocation {
+        bytes: vec![b'y'; pad_len].into_boxed_slice(),
+        dropped: Arc::clone(dropped),
+    };
+    let ptr = NonNull::new(alloc.bytes.as_ptr() as *mut u8)
+        .expect("tracked pad allocation is non-null");
+    let len = alloc.bytes.len();
+    // SAFETY: `ptr..ptr+len` addresses exactly the `Box<[u8]>` owned by
+    // `alloc`, which every resulting `Buffer` clone keeps alive through its
+    // `Arc<dyn Allocation>` owner, so the region stays valid for exactly as
+    // long as any buffer referencing it.
+    let values = unsafe {
+        arrow::buffer::Buffer::from_custom_allocation(ptr, len, Arc::new(alloc))
+    };
+    let offsets = arrow::buffer::Buffer::from_vec(vec![0i32, pad_len as i32]);
+    let data = arrow::array::ArrayDataBuilder::new(DataType::Utf8)
+        .len(1)
+        .add_buffer(offsets)
+        .add_buffer(values)
+        .build()?;
+    let pad = Arc::new(StringArray::from(data));
+    Ok(RecordBatch::try_new(
+        Arc::clone(r_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1)])),
+            Arc::new(Int32Array::from(vec![Some(20)])),
+            pad,
+        ],
+    )?)
+}
+
+/// One-shot stream that constructs its single batch lazily on the first
+/// poll, so no strong reference to the batch (or any of its backing
+/// buffers) exists before the join starts polling this child.
+struct LazyFirstPollBatchStream {
+    schema: SchemaRef,
+    make_batch: Option<Box<dyn FnOnce() -> Result<RecordBatch> + Send>>,
+}
+
+impl RecordBatchStream for LazyFirstPollBatchStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+impl Stream for LazyFirstPollBatchStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        Poll::Ready(self.make_batch.take().map(|make| make()))
+    }
+}
+
+/// When a crossing probe batch spills, the join must release the batch's
+/// real backing bytes immediately (retaining only the spill-file handle), so
+/// they are freed BEFORE the left build completes.
+///
+/// The probe batch is constructed lazily on the first child poll and its pad
+/// column's value buffer is a custom Arrow allocation whose owner's drop is
+/// observable: a pool-peak assertion or a weak array reference cannot
+/// establish this (a cloned buffer could pin the same allocation after the
+/// array wrapper died), while the drop sentinel proves the backing bytes are
+/// freed while the build is still paused at the gated left tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_crossing_probe_spill_releases_source_buffer_before_build_completes()
+-> Result<()> {
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // Left: a 32 KiB batch (crosses the 16 KiB threshold), then a gated tail
+    // batch so the build pauses verifiably before completing.
+    let big_left = make_batch(&l_schema, &[Some(1)], &[Some(10)], 32 * 1024);
+    let small_left = make_batch(&l_schema, &[Some(1)], &[Some(11)], 16);
+    let tail_reached = Arc::new(Notify::new());
+    let tail_gate = Arc::new(Notify::new());
+    let tail_reached_in_plan = Arc::clone(&tail_reached);
+    let tail_gate_in_plan = Arc::clone(&tail_gate);
+    let left_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&l_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].0)], 1),
+        move |_, _| {
+            Ok(Box::pin(ScriptedStream::new(
+                Arc::clone(&l_schema),
+                vec![
+                    Step::Batch(big_left.clone()),
+                    Step::NotifyThenWait {
+                        signal: Arc::clone(&tail_reached_in_plan),
+                        gate: Arc::clone(&tail_gate_in_plan),
+                    },
+                    Step::Batch(small_left.clone()),
+                ],
+            )))
+        },
+    ));
+
+    // Right: one 576 KiB batch whose pad column's value buffer is the
+    // tracked allocation; the batch is constructed on the first poll so the
+    // stream owns the only strong reference to it (and its buffers).
+    let allocation_dropped = Arc::new(AtomicBool::new(false));
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], 1),
+        {
+            let dropped = Arc::clone(&allocation_dropped);
+            let rs = Arc::clone(&r_schema);
+            move |_, _| {
+                let dropped = Arc::clone(&dropped);
+                let rs = Arc::clone(&rs);
+                Ok(Box::pin(LazyFirstPollBatchStream {
+                    schema: Arc::clone(&rs),
+                    make_batch: Some(Box::new(move || {
+                        make_tracked_pad_batch(&rs, &dropped)
+                    })),
+                }))
+            }
+        },
+    ));
+
+    let (join, df) = build_direct_partitioned_join(
+        left_plan,
+        right_plan,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(128 * 1024));
+    let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false);
+    let s0 = join.execute(0, Arc::clone(&ctx))?;
+
+    // Drive the join: left crossing (ReleasingFilter -> SampleRight), the
+    // crossing probe batch (RightCrossed published, then spilled and
+    // dropped), the KeepLeft build up to the gated left tail.
+    let t0 = SpawnedTask::spawn(common::collect(s0));
+    tokio::time::timeout(TEST_TIMEOUT, tail_reached.notified())
+        .await
+        .expect("build never reached the gated left tail within timeout");
+
+    // The crossing probe batch's real backing bytes are released before the
+    // build completes: only the spill-file handle is retained. The tracked
+    // allocation's owner is destroyed with the batch once the spill write
+    // finishes, so the sentinel fires while the build is still paused.
+    assert!(
+        allocation_dropped.load(Ordering::SeqCst),
+        "spilled crossing probe batch must release its real backing bytes while the build is paused"
+    );
+    assert!(
+        join.metrics().unwrap().spill_count().unwrap_or(0) >= 1,
+        "the crossing probe batch must have spilled"
+    );
+    assert!(
+        pool.reserved() <= 128 * 1024,
+        "peak reservation {} must stay within the pool while the build is paused",
+        pool.reserved()
+    );
+    assert_eq!(
+        metric_sum(
+            &join.metrics().unwrap(),
+            "adaptive_decision_reason_right_crossed"
+        ),
+        1
+    );
+    assert!(is_filter_complete(&df));
+    assert!(is_literal_true(&df.current()?));
+
+    // Resume the build tail and verify the spilled probe batch decodes back
+    // with stock-equivalent output (2 build rows x 1 probe row).
+    tail_gate.notify_one();
+    let out = tokio::time::timeout(TEST_TIMEOUT, t0)
+        .await
+        .expect("post-gate collection timed out")
+        .unwrap()?;
+    let mut lv_vals = collect_i32_column(&out, "lv");
+    lv_vals.sort();
+    assert_eq!(lv_vals, vec![10, 11]);
+    assert_eq!(collect_i32_column(&out, "rv"), vec![20, 20]);
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// Mixed retained-queue build handoff: `[Reserved, Spilled, Reserved/shared]`
+/// plus a live tail. `into_prefix_and_tail` must split at the first spill,
+/// transfer the charged counter and the reservation covering BOTH reserved
+/// batches (the shared trailing slice adds zero incremental bytes), replay
+/// the trailing run ahead of the live tail in exact arrival order, and
+/// delete the spill file once the replay is fully drained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_mixed_retained_build_replay_fifo_without_double_charging() -> Result<()>
+{
+    let schema = left_schema_with_meta();
+    // b0: charged in memory; b1: fresh backing buffers, spills; b2: zero-copy
+    // slice of b0 (shares its charged backing buffers).
+    let b0 = make_batch(
+        &schema,
+        &[Some(1), Some(2), Some(3), Some(4)],
+        &[Some(10), Some(20), Some(30), Some(40)],
+        64 * 1024,
+    );
+    let b1 = make_batch(
+        &schema,
+        &[Some(5), Some(6), Some(7), Some(8)],
+        &[Some(50), Some(60), Some(70), Some(80)],
+        64 * 1024,
+    );
+    let b2 = b0.slice(2, 2);
+    // Fresh tail batch with distinct values.
+    let b3 = make_batch(&schema, &[Some(9)], &[Some(90)], 16);
+
+    let charge_b0 = RecordBatchMemoryCounter::new().count_batch(&b0);
+    let charge_b1 = RecordBatchMemoryCounter::new().count_batch(&b1);
+    assert!(charge_b0 >= 200 * 1024 && charge_b1 >= 200 * 1024);
+
+    // Room for exactly b0: b1 spills, and b2 (sharing b0's charged buffers)
+    // adds zero incremental bytes so it still fits.
+    let pool = Arc::new(PeakTrackingMemoryPool::new(charge_b0 + charge_b1 / 8));
+    let res = MemoryConsumer::new("HashJoinInput[0]")
+        .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+    let mut buf = SideBuf::new(res, sidebuf_test_spiller(&schema));
+
+    let b0_bytes = buf
+        .retain_batch(b0.clone(), charge_b0, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(b0_bytes, charge_b0);
+    let b1_bytes = buf
+        .retain_batch(b1.clone(), charge_b1, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(b1_bytes, charge_b1);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Spilled(_))
+    ));
+    let b2_bytes = buf.counter.peek_batch(&b2);
+    let b2_bytes = buf
+        .retain_batch(b2.clone(), b2_bytes, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(
+        b2_bytes, 0,
+        "trailing slice shares the charged prefix's backing buffers: zero incremental"
+    );
+    assert_eq!(
+        pool.reserved(),
+        charge_b0,
+        "exactly one backing allocation charged for both reserved batches"
+    );
+
+    // Capture the spill file's path so its deletion can be observed.
+    let spill_path = match buf.retained.get(1) {
+        Some(RetainedBatch::Spilled(file)) => file
+            .path()
+            .expect("local spill file has a path")
+            .to_path_buf(),
+        Some(RetainedBatch::Reserved(_)) => {
+            panic!("expected the second retained entry to be spilled, got reserved")
+        }
+        None => panic!("expected two retained entries, got none"),
+    };
+    assert!(spill_path.exists(), "spill file must exist while retained");
+
+    // Split: the prefix takes the leading reserved run (only b0); the
+    // trailing run `[Spilled(b1), Reserved(b2)]` replays ahead of the live
+    // tail (gated, then b3).
+    let tail_gate = Arc::new(Notify::new());
+    let tail = Box::pin(ScriptedStream::new(
+        Arc::clone(&schema),
+        vec![Step::Wait(Arc::clone(&tail_gate)), Step::Batch(b3.clone())],
+    ));
+    let (prefix, tail_stream) = buf.into_prefix_and_tail(tail);
+    assert_eq!(prefix.batches, vec![b0.clone()]);
+    assert_eq!(prefix.reservation.size(), charge_b0);
+    assert_eq!(prefix.counter.memory_usage(), charge_b0);
+
+    // Exact FIFO replay order: decoded b1, then the shared b2, then the live
+    // tail b3 after the gate opens.
+    let mut tail_stream = tail_stream;
+    let first = tail_stream.next().await.unwrap()?;
+    assert_eq!(first, b1);
+    let second = tail_stream.next().await.unwrap()?;
+    assert_eq!(second, b2);
+    tail_gate.notify_one();
+    let third = tail_stream.next().await.unwrap()?;
+    assert_eq!(third, b3);
+    assert!(tail_stream.next().await.is_none());
+
+    // The spill file is deleted once fully drained, and dropping the charged
+    // prefix frees the whole reservation.
+    assert!(
+        !spill_path.exists(),
+        "spill file must be deleted once the replay is fully drained"
+    );
+    drop(prefix);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A trailing batch that does not fit its reservation may only spill
+/// through the blocking pool of a Tokio runtime: replaying a local spill
+/// file opens it through `tokio::fs::File::open`, which requires a runtime.
+/// Outside any runtime (manually-driven streams) the retention must fail
+/// cleanly instead of writing a file that could never be read back.
+#[test]
+fn sidebuf_spill_outside_tokio_runtime_fails_cleanly() {
+    let schema = left_schema_with_meta();
+    let batch = make_batch(&schema, &[Some(1)], &[Some(10)], 64 * 1024);
+    let charge = RecordBatchMemoryCounter::new().count_batch(&batch);
+    // The pool is far smaller than the batch, so its retention must spill.
+    let pool = Arc::new(PeakTrackingMemoryPool::new(charge / 8));
+    let res = MemoryConsumer::new("HashJoinInput[0]")
+        .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+    let mut buf = SideBuf::new(res, sidebuf_test_spiller(&schema));
+
+    let err = buf
+        .begin_retain(
+            batch,
+            charge,
+            RetainMode::ReservedOrSpilled,
+            PendingAdmission {
+                bytes: charge,
+                count_sampled: false,
+                owns_filter_release: false,
+            },
+        )
+        .expect_err("a spill attempt outside a Tokio runtime must fail cleanly");
+    assert!(
+        err.to_string().contains("outside a Tokio runtime"),
+        "expected a clean no-Tokio-runtime error, got: {err}"
+    );
+    assert!(
+        buf.retained.is_empty(),
+        "nothing may be retained when the spill attempt fails"
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// The partition that wins the left byte-crossing release and then fails its
+/// own retention must still discharge the dynamic filter: a sibling waiting
+/// on filter completion can never hang, and it must keep making progress
+/// once the errored releaser abandons the coordinator. The errored stream is
+/// held alive (not dropped) past the assertions.
+///
+/// Here the winner's crossing left batch (800 KiB) cannot fit the 512 KiB
+/// pool and the disk manager is disabled, so its single-batch spill write
+/// fails; the winner owns the discharge without `SampleRight` ever being
+/// published, and the sibling builds the planned left side under the
+/// terminal `KeepLeft(Abandoned)` decision.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_failing_left_crossing_releaser_discharges_filter_and_sibling_progresses()
+-> Result<()> {
+    let p = 2;
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+    let key0 = key_for_partition(0, p);
+    let key1 = key_for_partition(1, p);
+
+    // p0: a single 800 KiB left batch (crosses the 16 KiB threshold and
+    // cannot fit the 512 KiB pool). p1: small left batches.
+    let ls = Arc::clone(&l_schema);
+    let left_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&l_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+        move |part, _| {
+            let key = if part == 0 { key0 } else { key1 };
+            let pad = if part == 0 { 800 * 1024 } else { 16 };
+            Ok(Box::pin(VecStream::new(
+                Arc::clone(&ls),
+                vec![Ok(make_batch(
+                    &ls,
+                    &[Some(key)],
+                    &[Some((part as i32 + 1) * 100)],
+                    pad,
+                ))],
+            )))
+        },
+    ));
+    let right_plan = vec_plan(Arc::clone(&r_schema), &on[0].1, p, move |part, rs| {
+        let key = if part == 0 { key0 } else { key1 };
+        vec![Ok(make_batch(rs, &[Some(key)], &[Some(300)], 16))]
+    });
+
+    let (join, df) = build_direct_partitioned_join(
+        left_plan,
+        right_plan,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(512 * 1024));
+    let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), true);
+    let mut s0 = join.execute(0, Arc::clone(&ctx))?;
+    let s1 = join.execute(1, Arc::clone(&ctx))?;
+
+    // Drive both partitions: p0 wins the release claim and its spill write
+    // fails (disk disabled), so its stream surfaces the terminal error. The
+    // errored stream is never dropped here: it is held alive past the
+    // assertions below.
+    let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut r0: Result<Vec<RecordBatch>> = Ok(vec![]);
+        while let Some(item) = s0.next().await {
+            match item {
+                Ok(batch) => r0.as_mut().unwrap().push(batch),
+                Err(err) => {
+                    r0 = Err(err);
+                    break;
+                }
+            }
+        }
+        let r1 = common::collect(s1).await;
+        (r0, r1)
+    })
+    .await
+    .expect("failing releaser test timed out");
+
+    // The errored releaser stream surfaced the clean disk-disabled error.
+    let err = r0.expect_err("the failing releaser must error cleanly");
+    assert!(
+        err.to_string().contains("DiskManager is disabled"),
+        "expected clean disk-disabled resource error, got: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("HashJoinExec adaptive sampling spill"),
+        "error should name the trailing-batch spill attempt, got: {err}"
+    );
+
+    // The dynamic filter was discharged by the claimant even though its own
+    // retention failed: it completes at `lit(true)` (no waiter can hang),
+    // while `SampleRight` was never published.
+    assert!(
+        is_filter_complete(&df),
+        "the failing releaser must still discharge the dynamic filter"
+    );
+    assert!(is_literal_true(&df.current()?));
+
+    // The sibling keeps making progress: it builds the planned left side and
+    // produces its matched rows.
+    let r1 = r1?;
+    assert_eq!(collect_i32_column(&r1, "lv"), vec![200]);
+    assert_eq!(collect_i32_column(&r1, "rv"), vec![300]);
+
+    let metrics = join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_abandoned"),
+        1,
+        "the failing releaser's terminal cleanup abandons the coordinator"
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
+
+    // The errored stream is held alive above; dropping it and the join frees
+    // every reservation.
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// Dropping the winning releaser's stream while its single-batch spill write
+/// is still queued behind a fully-occupied blocking pool must reclaim the
+/// queued batch immediately: its real backing allocation is freed before
+/// any blocking worker becomes available, the claimed filter release is
+/// still discharged (so filter waiters can never hang) without `SampleRight`
+/// ever being published, and the sibling partition finishes under the
+/// terminal `KeepLeft(Abandoned)` decision. Afterwards the aborted write
+/// leaves no spill file and no pool reservation behind.
+///
+/// The runtime exposes a single blocking worker, which a gate task occupies
+/// before the winner is polled into its pending spill write, so the write
+/// task deterministically sits in Tokio's blocking queue when the winner's
+/// stream is dropped without polling it again. The winner's crossing left
+/// batch uses the tracked allocation so the release of its real backing
+/// bytes is observable, and the batch is constructed lazily so the dropped
+/// stream owns the only strong reference to it.
+#[test]
+fn adaptive_dropping_pending_spill_releaser_reclaims_queued_batch_immediately() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("failed to build the single-blocking-worker test runtime");
+    runtime
+        .block_on(async {
+            let p = 2;
+            let (l_schema, r_schema, on) = schemas_and_on()?;
+
+            // p0: a single ~576 KiB tracked left batch (crosses the 16 KiB
+            // threshold and cannot fit the 512 KiB pool, so its retention
+            // goes through a pending single-batch spill write). p1: one
+            // small left batch.
+            let allocation_dropped = Arc::new(AtomicBool::new(false));
+            let batch_constructed = Arc::new(AtomicBool::new(false));
+            let ls = Arc::clone(&l_schema);
+            let dropped_in_plan = Arc::clone(&allocation_dropped);
+            let constructed_in_plan = Arc::clone(&batch_constructed);
+            let left_plan = Arc::new(CustomPlan::new(
+                Arc::clone(&l_schema),
+                Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+                move |part, _| {
+                    let ls = Arc::clone(&ls);
+                    if part == 0 {
+                        let dropped = Arc::clone(&dropped_in_plan);
+                        let constructed = Arc::clone(&constructed_in_plan);
+                        Ok(Box::pin(LazyFirstPollBatchStream {
+                            schema: Arc::clone(&ls),
+                            make_batch: Some(Box::new(move || {
+                                constructed.store(true, Ordering::SeqCst);
+                                make_tracked_pad_batch(&ls, &dropped)
+                            })),
+                        }))
+                    } else {
+                        Ok(Box::pin(VecStream::new(
+                            Arc::clone(&ls),
+                            vec![Ok(make_batch(&ls, &[Some(1)], &[Some(100)], 16))],
+                        )))
+                    }
+                },
+            ));
+            // Both right partitions carry the same fixed key, so partition 1
+            // matches its own left row without depending on hash routing.
+            let right_plan = vec_plan(Arc::clone(&r_schema), &on[0].1, p, |_, rs| {
+                vec![Ok(make_batch(rs, &[Some(1)], &[Some(300)], 16))]
+            });
+
+            let (join, df) = build_direct_partitioned_join(
+                left_plan,
+                right_plan,
+                on,
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )?;
+
+            let pool = Arc::new(PeakTrackingMemoryPool::new(512 * 1024));
+            // The disk manager is enabled: the spill write would create a
+            // file if it ever ran.
+            let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false);
+            let mut s0 = join.execute(0, Arc::clone(&ctx))?;
+            let s1 = join.execute(1, Arc::clone(&ctx))?;
+
+            // Occupy the sole blocking worker before any spill write can be
+            // spawned, so the winner's write task is deterministically queued
+            // behind it.
+            let gate_entered = Arc::new(Barrier::new(2));
+            let gate_release = Arc::new(Barrier::new(2));
+            let gate_task = {
+                let entered = Arc::clone(&gate_entered);
+                let release = Arc::clone(&gate_release);
+                SpawnedTask::spawn_blocking(move || {
+                    entered.wait();
+                    release.wait();
+                })
+            };
+            gate_entered.wait();
+
+            // Poll the winner once: its crossing left batch is admitted
+            // (claiming the filter release) and its spill write is queued
+            // behind the occupied worker, so the stream parks pending.
+            let noop = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&noop);
+            assert!(
+                s0.poll_next_unpin(&mut cx).is_pending(),
+                "the winner must park on its queued spill write"
+            );
+            assert!(
+                batch_constructed.load(Ordering::SeqCst),
+                "the winner's crossing left batch must have been admitted"
+            );
+            assert!(
+                !allocation_dropped.load(Ordering::SeqCst),
+                "the queued spill payload must still be alive before the stream is dropped"
+            );
+            assert!(
+                !is_filter_complete(&df),
+                "the claimed release must still be pending while the write is queued"
+            );
+
+            // Drop the winning stream mid-write, without polling it again.
+            drop(s0);
+
+            // The queued batch's real backing bytes were reclaimed
+            // immediately, even though the sole blocking worker is still
+            // occupied and the aborted write task still sits in the blocking
+            // queue.
+            assert!(
+                allocation_dropped.load(Ordering::SeqCst),
+                "dropping the stream must reclaim the queued spill payload's \
+                 backing bytes before the blocking worker becomes available"
+            );
+            // The claimed filter release was still discharged (no waiter
+            // can hang) without `SampleRight` ever being published: the
+            // filter completes discharged to `lit(true)` rather than with
+            // real bounds.
+            assert!(is_filter_complete(&df));
+            assert!(is_literal_true(&df.current()?));
+
+            // The sibling finishes under the terminal `KeepLeft(Abandoned)`
+            // decision while the blocking worker is still occupied: it
+            // builds its small planned left side, probes through the
+            // discharged filter, and produces its matched row.
+            let r1 = tokio::time::timeout(TEST_TIMEOUT, common::collect(s1))
+                .await
+                .expect("sibling must complete while the blocking worker is occupied")?;
+            assert_eq!(collect_i32_column(&r1, "lv"), vec![100]);
+            assert_eq!(collect_i32_column(&r1, "rv"), vec![300]);
+
+            let metrics = join.metrics().unwrap();
+            assert_eq!(
+                metric_sum(&metrics, "adaptive_decision_reason_abandoned"),
+                1,
+                "the dropped winner's ticket must abandon the coordinator"
+            );
+            assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+            assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
+            assert_eq!(
+                metrics.spill_count().unwrap_or(0),
+                0,
+                "the aborted spill write must never create a spill file"
+            );
+
+            // Release the sole blocking worker: the aborted write task
+            // leaves the queue (cancelled without running) and leaves no
+            // file or reservation behind.
+            gate_release.wait();
+            gate_task
+                .join()
+                .await
+                .expect("gate task must not panic");
+            drop(join);
+            assert_pool_returns_to_zero(&pool).await;
+            Ok::<(), DataFusionError>(())
+        })
+        .unwrap();
+}
+
+/// An in-phase under-budget right sample that does not fit the pool fails
+/// with the original pool error instead of spilling, even with the disk
+/// manager enabled: ordinary sampled-prefix admission is strictly reserved so
+/// repeated zero-copy slices of one allocation can never inflate decision
+/// bytes (a spilled batch never commits its buffer addresses), while only
+/// crossing or late batches may spill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_in_phase_right_sample_never_spills_it_fails_with_pool_error()
+-> Result<()> {
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // Left: one ~512 KiB batch crossing the 256 KiB threshold (the winner
+    // reserves ~512 KiB of the 640 KiB pool and releases the filter). The
+    // right child passes through a `FilterExec`, whose output batches carry
+    // ~64 KiB of default-capacity buffer overhead beyond the raw pads, so
+    // the pads are chosen large enough for that overhead to be immaterial.
+    let left_batches = vec![make_batch(&l_schema, &[Some(1)], &[Some(10)], 512 * 1024)];
+    // Right: one ~160 KiB batch (96 KiB pad plus `FilterExec` buffer
+    // overhead), comfortably under the 256 KiB probe budget, but larger than
+    // the ~128 KiB left in the pool.
+    let right_batches = vec![make_batch(&r_schema, &[Some(1)], &[Some(20)], 96 * 1024)];
+
+    let (join, df) = build_direct_partitioned_join(
+        make_single_partition_src(Arc::clone(&l_schema), left_batches),
+        make_single_partition_src(Arc::clone(&r_schema), right_batches),
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(640 * 1024));
+    let err = execute_all_partitions(
+        &join,
+        1,
+        make_ctx(256 * 1024, 16, Some(Arc::clone(&pool)), false),
+    )
+    .await
+    .expect_err("the in-phase right sample must fail its reservation cleanly");
+
+    // The original pool error surfaces (naming the input reservation), not a
+    // spill attempt: in-phase sampled-prefix batches are never spilled.
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("HashJoinInput"),
+        "expected the original pool error, got: {err_str}"
+    );
+    assert!(
+        !err_str.contains("adaptive sampling spill"),
+        "an in-phase right sample must never spill, got: {err_str}"
+    );
+
+    // The filter was released and discharged by the left winner before the
+    // failing right sample.
+    assert!(is_filter_complete(&df));
+    assert!(is_literal_true(&df.current()?));
+    let metrics = join.metrics().unwrap();
+    assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 1);
+    assert_eq!(
+        metrics.spill_count().unwrap_or(0),
+        0,
+        "no batch may spill: the left winner fits, the right sample must not spill"
+    );
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
     Ok(())
 }
