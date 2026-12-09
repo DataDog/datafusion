@@ -1791,6 +1791,11 @@ impl ExecutionPlan for HashJoinExec {
         };
 
         let batch_size = context.session_config().batch_size();
+        let max_coalesce_batch_bytes = context
+            .session_config()
+            .options()
+            .execution
+            .max_coalesce_batch_bytes;
 
         // we have the batches and the hash map with their keys. We can how create a stream
         // over the right that uses this information to issue new batches.
@@ -1825,6 +1830,7 @@ impl ExecutionPlan for HashJoinExec {
             HashJoinStreamState::WaitBuildSide,
             BuildSide::Initial(BuildSideInitialState { left_fut }),
             batch_size,
+            max_coalesce_batch_bytes,
             vec![],
             self.right.output_ordering().is_some(),
             build_accumulator,

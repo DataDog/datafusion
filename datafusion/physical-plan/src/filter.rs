@@ -606,6 +606,11 @@ impl ExecutionPlan for FilterExec {
             context.task_id()
         );
         let metrics = FilterExecMetrics::new(&self.metrics, partition);
+        let max_batch_bytes = context
+            .session_config()
+            .options()
+            .execution
+            .max_coalesce_batch_bytes;
         Ok(Box::pin(FilterExecStream {
             schema: self.schema(),
             predicate: Arc::clone(&self.predicate),
@@ -616,7 +621,8 @@ impl ExecutionPlan for FilterExec {
                 self.schema(),
                 self.batch_size,
                 self.fetch,
-            ),
+            )
+            .with_max_batch_bytes(max_batch_bytes),
         }))
     }
 
