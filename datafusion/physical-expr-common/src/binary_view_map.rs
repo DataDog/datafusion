@@ -25,9 +25,8 @@ use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::{BinaryViewType, ByteViewType, DataType, StringViewType};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::utils::proxy::{HashTableAllocExt, VecAllocExt};
+use datafusion_common::utils::proxy::VecAllocExt;
 use std::fmt::Debug;
-use std::mem::size_of;
 use std::sync::Arc;
 
 /// HashSet optimized for storing string or binary values that can produce that
@@ -36,8 +35,19 @@ use std::sync::Arc;
 pub struct ArrowBytesViewSet(ArrowBytesViewMap<()>);
 
 impl ArrowBytesViewSet {
+    /// Creates a set that does not pre-allocate its hash table.
+    ///
+    /// See [`ArrowBytesViewMap::new`] for when to prefer this over
+    /// [`Self::with_capacity`].
     pub fn new(output_type: OutputType) -> Self {
         Self(ArrowBytesViewMap::new(output_type))
+    }
+
+    /// Creates a set with room for `map_capacity` entries.
+    ///
+    /// See [`ArrowBytesViewMap::with_capacity`].
+    pub fn with_capacity(output_type: OutputType, map_capacity: usize) -> Self {
+        Self(ArrowBytesViewMap::with_capacity(output_type, map_capacity))
     }
 
     /// Inserts each value from `values` into the set
@@ -51,9 +61,7 @@ impl ArrowBytesViewSet {
     /// Return the contents of this map and replace it with a new empty map with
     /// the same output type
     pub fn take(&mut self) -> Self {
-        let mut new_self = Self::new(self.0.output_type);
-        std::mem::swap(self, &mut new_self);
-        new_self
+        Self(self.0.take())
     }
 
     /// Converts this set into a `StringViewArray` or `BinaryViewArray`
@@ -125,8 +133,10 @@ where
     output_type: OutputType,
     /// Underlying hash set for each distinct value
     map: hashbrown::hash_table::HashTable<Entry<V>>,
-    /// Total size of the map in bytes
-    map_size: usize,
+    /// Hash table capacity to re-create the map with in [`Self::take`], so a
+    /// map built with [`Self::with_capacity`] keeps its pre-allocation when it
+    /// is emptied and reused
+    initial_map_capacity: usize,
 
     /// Views for all stored values (in insertion order)
     views: Vec<u128>,
@@ -147,18 +157,36 @@ where
     null: Option<(V, usize)>,
 }
 
-/// The size, in number of entries, of the initial hash table
-const INITIAL_MAP_CAPACITY: usize = 512;
+/// The size, in number of entries, of the hash table pre-allocated by
+/// [`ArrowBytesViewMap::with_capacity`]. It is a warm up size for maps that go
+/// on to hold many values, not a bound on what the map can hold.
+pub const INITIAL_MAP_CAPACITY: usize = 512;
 
 impl<V> ArrowBytesViewMap<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
 {
+    /// Creates a map that does not pre-allocate its hash table.
+    ///
+    /// Use this when maps are created in large numbers and most of them stay
+    /// small, such as the per group `COUNT(DISTINCT)` accumulators that
+    /// `GroupsAccumulatorAdapter` creates one of per group. There the
+    /// pre-allocation dwarfs the values the map actually holds.
     pub fn new(output_type: OutputType) -> Self {
+        Self::with_capacity(output_type, 0)
+    }
+
+    /// Creates a map whose hash table is pre-allocated for `map_capacity`
+    /// entries.
+    ///
+    /// Use this for the few long lived maps that are each expected to hold many
+    /// values, such as the single map backing a `GROUP BY` on one string
+    /// column. The capacity is preserved across [`Self::take`].
+    pub fn with_capacity(output_type: OutputType, map_capacity: usize) -> Self {
         Self {
             output_type,
-            map: hashbrown::hash_table::HashTable::with_capacity(INITIAL_MAP_CAPACITY),
-            map_size: 0,
+            map: hashbrown::hash_table::HashTable::with_capacity(map_capacity),
+            initial_map_capacity: map_capacity,
             views: Vec::new(),
             in_progress: Vec::new(),
             completed: Vec::new(),
@@ -172,9 +200,25 @@ where
     /// Return the contents of this map and replace it with a new empty map with
     /// the same output type
     pub fn take(&mut self) -> Self {
-        let mut new_self = Self::new(self.output_type);
+        let mut new_self =
+            Self::with_capacity(self.output_type, self.initial_map_capacity);
         std::mem::swap(self, &mut new_self);
         new_self
+    }
+
+    /// Empties this map and releases every allocation it holds, so
+    /// [`Self::size`] drops to approximately zero.
+    ///
+    /// This is the difference from [`Self::take`]: `take` restores the capacity
+    /// the map was configured with so the emptied map stays warm for continued
+    /// use, which is what emitting wants, whereas here the point is to hand the
+    /// memory back, as before spilling or before a downstream sort. The
+    /// configured capacity is remembered, so the next [`Self::take`] warms the
+    /// map up again.
+    pub fn clear_and_release(&mut self) {
+        let mut released = Self::with_capacity(self.output_type, 0);
+        released.initial_map_capacity = self.initial_map_capacity;
+        *self = released;
     }
 
     /// Inserts each value from `values` into the map, invoking `payload_fn` for
@@ -367,8 +411,7 @@ where
                     payload,
                 };
 
-                self.map
-                    .insert_accounted(new_header, |h| h.hash, &mut self.map_size);
+                self.map.insert_unique(hash, new_header, |h| h.hash);
                 payload
             };
             observe_payload_fn(payload);
@@ -471,12 +514,17 @@ where
     /// Return the total size, in bytes, of memory used to store the data in
     /// this set, not including `self`
     pub fn size(&self) -> usize {
+        // `HashTable::allocation_size` reports the whole hashbrown allocation,
+        // which is the entry array plus the control bytes plus the trailing
+        // group, so it is larger than `capacity() * size_of::<Entry<V>>()`. It
+        // is a constant time layout calculation, not a walk of the table.
+        let map_size = self.map.allocation_size();
         let views_size = self.views.len() * size_of::<u128>();
         let in_progress_size = self.in_progress.capacity();
         let completed_size: usize = self.completed.iter().map(|b| b.len()).sum();
         let nulls_size = self.nulls.allocated_size();
 
-        self.map_size
+        map_size
             + views_size
             + in_progress_size
             + completed_size
@@ -492,7 +540,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArrowBytesMap")
             .field("map", &"<map>")
-            .field("map_size", &self.map_size)
+            .field("map_allocation_size", &self.map.allocation_size())
             .field("views_len", &self.views.len())
             .field("completed_buffers", &self.completed.len())
             .field("random_state", &self.random_state)
@@ -527,6 +575,7 @@ where
 mod tests {
     use arrow::array::{GenericByteViewArray, StringViewArray};
     use datafusion_common::HashMap;
+    use std::mem::size_of;
 
     use super::*;
 
@@ -713,6 +762,106 @@ mod tests {
         assert!(size_after_values2 > size_after_values1);
 
         assert_eq!(set.len(), 10);
+    }
+
+    /// A lower bound on the bytes a hashbrown table holding `entries` entries
+    /// of type `T` must allocate: one entry slot and one control byte each.
+    /// Derived independently of the production accounting so it can bracket it.
+    fn min_table_bytes<T>(entries: usize) -> usize {
+        entries * (size_of::<T>() + 1)
+    }
+
+    #[test]
+    fn map_new_does_not_allocate() {
+        let map = ArrowBytesViewMap::<()>::new(OutputType::Utf8View);
+
+        assert_eq!(map.map.capacity(), 0);
+        assert_eq!(map.map.allocation_size(), 0);
+        assert_eq!(map.size(), 0);
+    }
+
+    #[test]
+    fn test_size_counts_initial_hash_table_capacity() {
+        let map = ArrowBytesViewMap::<()>::with_capacity(
+            OutputType::Utf8View,
+            INITIAL_MAP_CAPACITY,
+        );
+
+        assert!(map.map.capacity() >= INITIAL_MAP_CAPACITY);
+        assert_eq!(map.size(), map.map.allocation_size());
+
+        // Before this accounting was corrected the map reported exactly
+        // `capacity() * size_of::<Entry<V>>()`, which leaves out the control
+        // bytes and undercounts the real allocation by roughly half.
+        let lower_bound = min_table_bytes::<Entry<()>>(map.map.capacity());
+        assert!(
+            map.size() >= lower_bound,
+            "expected {} to be at least {lower_bound}",
+            map.size()
+        );
+        assert!(
+            map.size() <= 2 * lower_bound + 64,
+            "expected {} to be within a small factor of {lower_bound}",
+            map.size()
+        );
+        assert!(
+            map.size() > map.map.capacity() * size_of::<Entry<()>>(),
+            "expected {} to exceed {}",
+            map.size(),
+            map.map.capacity() * size_of::<Entry<()>>()
+        );
+    }
+
+    #[test]
+    fn take_preserves_the_capacity_the_map_was_built_with() {
+        let mut preallocated = ArrowBytesViewMap::<()>::with_capacity(
+            OutputType::Utf8View,
+            INITIAL_MAP_CAPACITY,
+        );
+        let capacity = preallocated.map.capacity();
+        preallocated.take();
+        assert_eq!(preallocated.map.capacity(), capacity);
+
+        let mut lazy = ArrowBytesViewMap::<()>::new(OutputType::Utf8View);
+        lazy.take();
+        assert_eq!(lazy.map.capacity(), 0);
+    }
+
+    #[test]
+    fn clear_and_release_frees_the_preallocation_that_take_keeps() {
+        let mut map = ArrowBytesViewMap::<()>::with_capacity(
+            OutputType::Utf8View,
+            INITIAL_MAP_CAPACITY,
+        );
+        let values: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..1_000).map(|i| format!("distinct value number {i}")),
+        ));
+        map.insert_if_new(&values, |_| (), |_| ());
+
+        let warm_size = map.map.allocation_size();
+        assert!(warm_size > 0);
+
+        // `take` deliberately keeps the map warm, so it does not release the
+        // configured capacity.
+        map.take();
+        let taken_size = map.size();
+        assert!(
+            taken_size >= min_table_bytes::<Entry<()>>(INITIAL_MAP_CAPACITY),
+            "expected take to retain the warm up allocation, got {taken_size}"
+        );
+
+        map.clear_and_release();
+        assert_eq!(map.map.allocation_size(), 0);
+        let released_size = map.size();
+        assert!(
+            released_size < 128,
+            "expected the released map to report approximately zero bytes, got {released_size}"
+        );
+
+        // The configured capacity survives, so the map warms back up when it is
+        // emitted from again.
+        map.take();
+        assert!(map.map.capacity() >= INITIAL_MAP_CAPACITY);
     }
 
     #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
