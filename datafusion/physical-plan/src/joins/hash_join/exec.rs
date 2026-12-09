@@ -235,7 +235,6 @@ fn concat_batches_tracked(
     let base_reserved = reservation.size().saturating_sub(batches_mem_bytes);
     let copy_estimate = estimate_concat_alloc_bytes(schema, &batches);
     reservation.try_grow(copy_estimate)?;
-    metrics.build_mem_used.set_max(reservation.size());
     let batch = if reverse {
         concat_batches(schema, batches.iter().rev())?
     } else {
@@ -244,6 +243,12 @@ fn concat_batches_tracked(
     drop(batches);
     let mut counter = RecordBatchMemoryCounter::new();
     let actual_bytes = counter.count_batch(&batch);
+    // Record the exact peak while both inputs and consolidated batch were live.
+    metrics.build_mem_used.set_max(
+        base_reserved
+            .saturating_add(batches_mem_bytes)
+            .saturating_add(actual_bytes),
+    );
     reservation.try_resize(base_reserved.saturating_add(actual_bytes))?;
     metrics.build_mem_used.set_max(reservation.size());
     Ok(batch)
@@ -308,7 +313,6 @@ fn evaluate_build_keys_tracked(
         }
     }
     reservation.try_grow(estimated_bytes)?;
-    metrics.build_mem_used.set_max(reservation.size());
     let left_values = evaluate_expressions_to_arrays(on_left, batch)?;
 
     // Count only unique buffers not already shared with `batch`.
@@ -434,7 +438,6 @@ fn try_create_array_map(
     let base_before_map = reservation.size();
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
     reservation.try_grow(mem_size)?;
-    metrics.build_mem_used.set_max(reservation.size());
     let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
     reservation.try_resize(base_before_map.saturating_add(array_map.size()))?;
     metrics.build_mem_used.set_max(reservation.size());
