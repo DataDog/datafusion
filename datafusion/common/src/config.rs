@@ -887,6 +887,15 @@ config_namespace! {
         /// target batch size is determined by the configuration setting
         pub coalesce_batches: bool, default = true
 
+        /// Soft post-push buffered payload byte threshold for batch coalescing
+        /// (`FilterExec`, `RepartitionExec`, `HashJoinExec`, `AsyncFuncExec`,
+        /// `CoalesceBatchesExec`). When buffered payload bytes (excluding fixed
+        /// per-column slot preallocations) reach this threshold, an in-progress
+        /// batch is flushed early rather than waiting for `batch_size` rows.
+        /// Set to `None` to disable byte-based flushing, or `Some(0)` to flush
+        /// on every non-empty push.
+        pub max_coalesce_batch_bytes: Option<usize>, default = Some(16 * 1024 * 1024)
+
         /// Should DataFusion collect statistics when first creating a table.
         /// Has no effect after the table is created. Defaults to true.
         pub collect_statistics: bool, default = true

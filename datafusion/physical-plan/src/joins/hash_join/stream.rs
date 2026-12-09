@@ -481,6 +481,7 @@ impl HashJoinStream {
         state: HashJoinStreamState,
         build_side: BuildSide,
         batch_size: usize,
+        max_coalesce_batch_bytes: Option<usize>,
         hashes_buffer: Vec<u64>,
         right_side_ordered: bool,
         build_accumulator: Option<Arc<SharedBuildAccumulator>>,
@@ -490,7 +491,8 @@ impl HashJoinStream {
     ) -> Self {
         // Create output buffer with coalescing and optional fetch limit.
         let output_buffer =
-            LimitedBatchCoalescer::new(Arc::clone(&schema), batch_size, fetch);
+            LimitedBatchCoalescer::new(Arc::clone(&schema), batch_size, fetch)
+                .with_max_batch_bytes(max_coalesce_batch_bytes);
 
         Self {
             partition,

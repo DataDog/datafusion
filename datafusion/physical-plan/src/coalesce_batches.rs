@@ -53,11 +53,13 @@ use futures::stream::{Stream, StreamExt};
 /// `CoalesceBatchesExec` combines small batches into larger batches for more
 /// efficient vectorized processing by later operators.
 ///
-/// The operator buffers batches until it collects `target_batch_size` rows and
-/// then emits a single concatenated batch. When only a limited number of rows
-/// are necessary (specified by the `fetch` parameter), the operator will stop
-/// buffering and returns the final batch once the number of collected rows
-/// reaches the `fetch` value.
+/// The operator buffers batches until it collects `target_batch_size` rows (or
+/// until buffered payload bytes reach
+/// `datafusion.execution.max_coalesce_batch_bytes`) and then emits a
+/// concatenated batch. When only a limited number of rows are necessary
+/// (specified by the `fetch` parameter), the operator will stop buffering and
+/// returns the final batch once the number of collected rows reaches the
+/// `fetch` value.
 ///
 /// See [`LimitedBatchCoalescer`] for more information
 #[deprecated(
@@ -225,13 +227,19 @@ impl ExecutionPlan for CoalesceBatchesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let max_batch_bytes = context
+            .session_config()
+            .options()
+            .execution
+            .max_coalesce_batch_bytes;
         Ok(Box::pin(CoalesceBatchesStream {
             input: self.input.execute(partition, context)?,
             coalescer: LimitedBatchCoalescer::new(
                 self.input.schema(),
                 self.target_batch_size,
                 self.fetch,
-            ),
+            )
+            .with_max_batch_bytes(max_batch_bytes),
             baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
             completed: false,
         }))

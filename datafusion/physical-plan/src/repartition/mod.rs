@@ -272,13 +272,17 @@ struct SharedCoalescer {
 }
 
 impl SharedCoalescer {
-    fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
+    fn new(
+        schema: SchemaRef,
+        target_batch_size: usize,
+        max_batch_bytes: Option<usize>,
+        num_senders: usize,
+    ) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
-                schema,
-                target_batch_size,
-                None,
-            ))),
+            inner: Arc::new(Mutex::new(
+                LimitedBatchCoalescer::new(schema, target_batch_size, None)
+                    .with_max_batch_bytes(max_batch_bytes),
+            )),
             active_senders: Arc::new(AtomicUsize::new(num_senders)),
         }
     }
@@ -541,6 +545,11 @@ impl RepartitionExecState {
                 SharedCoalescer::new(
                     input.schema(),
                     context.session_config().batch_size(),
+                    context
+                        .session_config()
+                        .options()
+                        .execution
+                        .max_coalesce_batch_bytes,
                     num_input_partitions,
                 )
             });

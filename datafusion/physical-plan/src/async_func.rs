@@ -240,7 +240,8 @@ impl ExecutionPlan for AsyncFuncExec {
                 Arc::clone(&self.input.schema()),
                 config_options_ref.execution.batch_size.get(),
                 None,
-            ),
+            )
+            .with_max_batch_bytes(config_options_ref.execution.max_coalesce_batch_bytes),
         };
 
         let stream_with_async_functions = coalesced_input_stream.then(move |batch| {
