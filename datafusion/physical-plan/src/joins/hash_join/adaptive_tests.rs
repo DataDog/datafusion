@@ -6184,3 +6184,723 @@ async fn adaptive_in_phase_right_sample_never_spills_it_fails_with_pool_error()
     assert_pool_returns_to_zero(&pool).await;
     Ok(())
 }
+
+/// Test-only `PhysicalExpr` wrapper that records `pool.reserved()` every time
+/// `evaluate` is invoked, delegating schema/children/evaluation to `inner` so
+/// `collect_columns` still sees all referenced columns.
+struct PoolObservingExpr {
+    inner: PhysicalExprRef,
+    pool: Arc<PeakTrackingMemoryPool>,
+    observed_reserved: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl PoolObservingExpr {
+    fn new(
+        inner: PhysicalExprRef,
+        pool: Arc<PeakTrackingMemoryPool>,
+    ) -> (Arc<Self>, Arc<std::sync::Mutex<Vec<usize>>>) {
+        let observed_reserved = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let expr = Arc::new(Self {
+            inner,
+            pool,
+            observed_reserved: Arc::clone(&observed_reserved),
+        });
+        (expr, observed_reserved)
+    }
+}
+
+impl fmt::Debug for PoolObservingExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PoolObservingExpr({})", self.inner)
+    }
+}
+
+impl fmt::Display for PoolObservingExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+impl PartialEq for PoolObservingExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner.as_ref() == other.inner.as_ref()
+            && Arc::ptr_eq(&self.observed_reserved, &other.observed_reserved)
+    }
+}
+
+impl Eq for PoolObservingExpr {}
+
+impl std::hash::Hash for PoolObservingExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use datafusion_physical_expr_common::physical_expr::DynHash;
+        self.inner.dyn_hash(state);
+        Arc::as_ptr(&self.observed_reserved).hash(state);
+    }
+}
+
+impl PhysicalExpr for PoolObservingExpr {
+    fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+        self.inner.data_type(input_schema)
+    }
+
+    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        self.inner.nullable(input_schema)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<datafusion_expr::ColumnarValue> {
+        self.observed_reserved
+            .lock()
+            .unwrap()
+            .push(self.pool.reserved());
+        self.inner.evaluate(batch)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.inner]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(Self {
+            inner: Arc::clone(&children[0]),
+            pool: Arc::clone(&self.pool),
+            observed_reserved: Arc::clone(&self.observed_reserved),
+        }))
+    }
+
+    fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt_sql(f)
+    }
+}
+
+/// Multi-batch adaptive `BuildPrefix` must seed `batches_mem_bytes` with
+/// `prefix.reservation.size()` so `concat_batches_tracked` releases the
+/// prefix reservation after dropping the input batches instead of permanently
+/// double-counting it before `ArrayMap` reserves its own memory.
+#[tokio::test]
+async fn adaptive_build_prefix_concat_releases_prefix_reservation_for_array_map()
+-> Result<()> {
+    use crate::joins::ArrayMap;
+    use arrow::array::Int64Array;
+
+    let rows_per_batch = 131_072_i64;
+    let total_rows = (rows_per_batch * 2) as usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let make_dense_batch = |start: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    start..(start + rows_per_batch),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    start..(start + rows_per_batch),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let b1 = make_dense_batch(0);
+    let b2 = make_dense_batch(rows_per_batch);
+    let mut prefix_counter = RecordBatchMemoryCounter::new();
+    let prefix_bytes = prefix_counter.count_batch(&b1) + prefix_counter.count_batch(&b2);
+    let concat_batch = arrow::compute::concat_batches(&schema, [&b1, &b2])?;
+    let concat_bytes = RecordBatchMemoryCounter::new().count_batch(&concat_batch);
+    assert_eq!(prefix_bytes, concat_bytes);
+    let map_est = ArrayMap::estimate_memory_size(0, (total_rows - 1) as u64, total_rows);
+
+    // Pool sits strictly between max(prefix + concat, concat + map_est) and
+    // prefix + concat + map_est: failing to release the pre-sampled prefix
+    // reservation after `concat_batches` would demand prefix + concat + map_est
+    // and fail with ResourcesExhausted.
+    let true_peak = (prefix_bytes + concat_bytes).max(concat_bytes + map_est);
+    let double_counted_peak = prefix_bytes + concat_bytes + map_est;
+    let limit = true_peak + (double_counted_peak - true_peak) / 2;
+    assert!(limit > true_peak && limit < double_counted_peak);
+    // `concat_bytes + map_est <= prefix_bytes + concat_bytes`, so the overlap
+    // during `concat_batches_tracked` defines the exact `build_mem_used` peak.
+    assert!(concat_bytes + map_est <= prefix_bytes + concat_bytes);
+
+    let on: JoinOn = vec![(
+        Arc::new(Column::new_with_schema("k", &schema)?),
+        Arc::new(Column::new_with_schema("k", &schema)?),
+    )];
+    let (join, _df) = build_direct_partitioned_join(
+        make_single_partition_src(Arc::clone(&schema), vec![b1.clone(), b2]),
+        make_single_partition_src(Arc::clone(&schema), vec![b1.slice(0, 16)]),
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(limit));
+    let ctx = make_ctx(prefix_bytes * 2, 8192, Some(Arc::clone(&pool)), true);
+    let out = execute_all_partitions(&join, 1, ctx).await?;
+    let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 16);
+
+    let metrics = join.metrics().unwrap();
+    assert_eq!(metric_sum(&metrics, "array_map_created_count"), 1);
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_left_small"),
+        1,
+        "must prove the adaptive KeepLeft BuildPrefix path ran"
+    );
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+        prefix_bytes
+    );
+    assert_eq!(
+        metric_sum(&metrics, "build_mem_used"),
+        prefix_bytes + concat_bytes,
+        "exact peak rules out both prefix double-counting and over-reporting"
+    );
+    assert_eq!(pool.peak_reserved(), true_peak);
+
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// Adaptive build paths (`KeepLeft`, `SwapRight`, and computed join keys)
+/// share `collect_left_input`'s transient `concat_batches` and computed-key
+/// memory reservations without bypassing the memory pool or leaking on drop.
+#[tokio::test]
+async fn adaptive_build_prefix_reserves_transient_concat_and_computed_keys() -> Result<()>
+{
+    use crate::joins::join_hash_map::JoinHashMapU32;
+    use datafusion_common::utils::memory::estimate_memory_size;
+
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // Sparse keys force HashMap (not ArrayMap) across two independent ~128 KiB
+    // batches (~256 KiB total).
+    let l1 = make_batch(
+        &l_schema,
+        &[Some(1), Some(1_000_000)],
+        &[Some(10), Some(11)],
+        64 * 1024,
+    );
+    let l2 = make_batch(
+        &l_schema,
+        &[Some(2), Some(2_000_000)],
+        &[Some(20), Some(21)],
+        64 * 1024,
+    );
+    let mut left_counter = RecordBatchMemoryCounter::new();
+    let left_two_bytes = left_counter.count_batch(&l1) + left_counter.count_batch(&l2);
+    let left_rows = l1.num_rows() + l2.num_rows();
+    let left_hash_map_est =
+        estimate_memory_size::<(u32, u64)>(left_rows, size_of::<JoinHashMapU32>())?
+            .saturating_add(left_rows * size_of::<u32>());
+    let r_small = make_batch(&r_schema, &[Some(1), Some(2)], &[Some(100), Some(200)], 16);
+
+    // 1. KeepLeft: tight pool fits 1x BuildPrefix + hash map, not 2x transient concat copy.
+    {
+        let (join, _df) = build_direct_partitioned_join(
+            make_single_partition_src(
+                Arc::clone(&l_schema),
+                vec![l1.clone(), l2.clone()],
+            ),
+            make_single_partition_src(Arc::clone(&r_schema), vec![r_small.clone()]),
+            on.clone(),
+            None,
+            JoinType::Inner,
+            None,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let pool = Arc::new(PeakTrackingMemoryPool::new(left_two_bytes + 48 * 1024));
+        let err = execute_all_partitions(
+            &join,
+            1,
+            make_ctx(left_two_bytes * 2, 16, Some(Arc::clone(&pool)), true),
+        )
+        .await
+        .expect_err("KeepLeft multi-batch concat must fail under a 1x pool");
+        assert!(
+            err.to_string().contains("Resources exhausted"),
+            "unexpected error: {err}"
+        );
+        // Prove the failure happened AFTER committing adaptive KeepLeft
+        // (during concat_batches), not on the stock path or during sampling.
+        let metrics = join.metrics().unwrap();
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_decision_reason_left_small"),
+            1
+        );
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+            left_two_bytes
+        );
+        assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+        drop(join);
+        assert_pool_returns_to_zero(&pool).await;
+    }
+
+    // 2. KeepLeft: 2x pool succeeds without double-counting the prefix.
+    {
+        let (join, _df) = build_direct_partitioned_join(
+            make_single_partition_src(
+                Arc::clone(&l_schema),
+                vec![l1.clone(), l2.clone()],
+            ),
+            make_single_partition_src(Arc::clone(&r_schema), vec![r_small.clone()]),
+            on.clone(),
+            None,
+            JoinType::Inner,
+            None,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let pool = Arc::new(PeakTrackingMemoryPool::new(left_two_bytes * 2 + 128 * 1024));
+        let out = execute_all_partitions(
+            &join,
+            1,
+            make_ctx(left_two_bytes * 2, 16, Some(Arc::clone(&pool)), true),
+        )
+        .await?;
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        let metrics = join.metrics().unwrap();
+        assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_decision_reason_left_small"),
+            1
+        );
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+            left_two_bytes
+        );
+        assert_eq!(metric_sum(&metrics, "array_map_created_count"), 0);
+        // Peak build memory must equal hash_map + sampled BuildPrefix +
+        // concatenated output batch being live simultaneously.
+        let mut concat_counter = RecordBatchMemoryCounter::new();
+        let concat_left = arrow::compute::concat_batches(&l_schema, [&l2, &l1])?;
+        let concat_left_bytes = concat_counter.count_batch(&concat_left);
+        assert_eq!(
+            metric_sum(&metrics, "build_mem_used"),
+            left_hash_map_est + left_two_bytes + concat_left_bytes,
+            "expected exact build_mem_used == map ({left_hash_map_est}) + prefix ({left_two_bytes}) + concat ({concat_left_bytes})"
+        );
+        drop(join);
+        assert_pool_returns_to_zero(&pool).await;
+    }
+
+    // 3. SwapRight: large left crosses threshold, small multi-batch right swaps
+    // into build via BuildPrefix and must reserve its transient concat copy.
+    // Give `swap_threshold` ample headroom for FilterExec's per-batch coalescer
+    // buffer overhead (~64 KiB per emitted batch) while staying well below `l_big`.
+    let l_big = make_batch(
+        &l_schema,
+        &[Some(1), Some(2)],
+        &[Some(10), Some(20)],
+        512 * 1024,
+    );
+    let r1 = make_batch(
+        &r_schema,
+        &[Some(1), Some(1_000_000)],
+        &[Some(100), Some(101)],
+        64 * 1024,
+    );
+    let r2 = make_batch(
+        &r_schema,
+        &[Some(2), Some(2_000_000)],
+        &[Some(200), Some(201)],
+        64 * 1024,
+    );
+    let left_big_bytes = RecordBatchMemoryCounter::new().count_batch(&l_big);
+    let mut right_counter = RecordBatchMemoryCounter::new();
+    let right_two_bytes = right_counter.count_batch(&r1) + right_counter.count_batch(&r2);
+    let mut concat_right_counter = RecordBatchMemoryCounter::new();
+    let concat_right = arrow::compute::concat_batches(&r_schema, [&r2, &r1])?;
+    let concat_right_bytes = concat_right_counter.count_batch(&concat_right);
+    let swap_threshold = 640 * 1024;
+    assert!(left_big_bytes > swap_threshold && right_two_bytes < swap_threshold);
+
+    {
+        let (join, _df) = build_direct_partitioned_join(
+            make_single_partition_src(Arc::clone(&l_schema), vec![l_big.clone()]),
+            make_single_partition_src(
+                Arc::clone(&r_schema),
+                vec![r1.clone(), r2.clone()],
+            ),
+            on.clone(),
+            None,
+            JoinType::Inner,
+            None,
+            NullEquality::NullEqualsNothing,
+        )?;
+        // Fits ReplayStream(left_big) + sampled right (including FilterExec overhead) + hash map,
+        // but NOT the transient ~256 KiB concat_batches copy of right.
+        // Flush FilterExec's coalescer on every batch so HashJoinExec receives r1 and r2 separately.
+        let pool = Arc::new(PeakTrackingMemoryPool::new(
+            left_big_bytes + right_two_bytes + 192 * 1024,
+        ));
+        let err = execute_all_partitions(
+            &join,
+            1,
+            make_ctx_with(swap_threshold, 16, Some(Arc::clone(&pool)), true, |opts| {
+                opts.execution.max_coalesce_batch_bytes = Some(0);
+            }),
+        )
+        .await
+        .expect_err("SwapRight multi-batch concat must fail without transient headroom");
+        assert!(
+            err.to_string().contains("Resources exhausted"),
+            "unexpected error: {err}"
+        );
+        // Verify the failure occurred after committing SwapRight (during concat_batches),
+        // not during sampling.
+        let metrics = join.metrics().unwrap();
+        assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 1);
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
+            1
+        );
+        drop(join);
+        assert_pool_returns_to_zero(&pool).await;
+    }
+
+    {
+        let (join, _df) = build_direct_partitioned_join(
+            make_single_partition_src(Arc::clone(&l_schema), vec![l_big]),
+            make_single_partition_src(Arc::clone(&r_schema), vec![r1, r2]),
+            on,
+            None,
+            JoinType::Inner,
+            None,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let pool = Arc::new(PeakTrackingMemoryPool::new(
+            left_big_bytes + right_two_bytes * 2 + 384 * 1024,
+        ));
+        let out = execute_all_partitions(
+            &join,
+            1,
+            make_ctx_with(swap_threshold, 16, Some(Arc::clone(&pool)), true, |opts| {
+                opts.execution.max_coalesce_batch_bytes = Some(0);
+            }),
+        )
+        .await?;
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        let metrics = join.metrics().unwrap();
+        assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 1);
+        assert_eq!(
+            metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
+            1
+        );
+        assert!(
+            metric_sum(&metrics, "build_mem_used")
+                >= right_two_bytes + concat_right_bytes,
+            "expected build_mem_used ({}) >= prefix ({right_two_bytes}) + concat ({concat_right_bytes})",
+            metric_sum(&metrics, "build_mem_used")
+        );
+        drop(join);
+        assert_pool_returns_to_zero(&pool).await;
+    }
+
+    // 4. Computed join key on adaptive BuildPrefix reserves `estimated_bytes`
+    // BEFORE evaluating the consolidated expression (`evaluate_build_keys_tracked`).
+    // Use an instrumented expression (`PoolObservingExpr`) on `on_left` to observe
+    // `pool.reserved()` inside `evaluate` itself, so dropping the pre-allocation
+    // `reservation.try_grow(estimated_bytes)` immediately fails both subcases.
+    {
+        use arrow::array::Int64Array;
+
+        let n = 4096_i64;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n)),
+                Arc::new(Int64Array::from_iter_values(0..n)),
+            ],
+        )
+        .unwrap();
+        let batch_bytes = RecordBatchMemoryCounter::new().count_batch(&batch);
+        let computed_key_bytes = (n as usize) * size_of::<i64>();
+        // `a + b` references both Int64 columns (2 * 32 KiB = 64 KiB), while
+        // the fixed-width output is 32 KiB, so `estimate_computed_key_bytes`
+        // reserves `max(input_bytes, fixed_output_bytes) = batch_bytes`.
+        let estimated_key_bytes = batch.column(0).get_array_memory_size()
+            + batch.column(1).get_array_memory_size();
+        assert!(estimated_key_bytes > computed_key_bytes);
+
+        let base_key: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new_with_schema("a", &schema)?),
+            Operator::Plus,
+            Arc::new(Column::new_with_schema("b", &schema)?),
+        ));
+
+        // 4a. Tight pool strictly between `batch + actual_key` and
+        // `batch + estimated_key`: `try_grow(estimated_bytes)` must reject
+        // BEFORE consolidated key evaluation runs.
+        {
+            let pool = Arc::new(PeakTrackingMemoryPool::new(
+                batch_bytes + estimated_key_bytes - 1,
+            ));
+            let (observing_left_key, observed_reserved) =
+                PoolObservingExpr::new(Arc::clone(&base_key), Arc::clone(&pool));
+            let computed_on: JoinOn = vec![(observing_left_key, Arc::clone(&base_key))];
+            let (join, _df) = build_direct_partitioned_join(
+                make_single_partition_src(Arc::clone(&schema), vec![batch.clone()]),
+                make_single_partition_src(Arc::clone(&schema), vec![batch.clone()]),
+                computed_on,
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )?;
+            let err = execute_all_partitions(
+                &join,
+                1,
+                make_ctx(batch_bytes * 4, 8192, Some(Arc::clone(&pool)), true),
+            )
+            .await
+            .expect_err(
+                "pre-allocation try_grow(estimated_bytes) must fail before evaluating consolidated computed key",
+            );
+            assert!(
+                err.to_string().contains("Resources exhausted"),
+                "unexpected error: {err}"
+            );
+            let metrics = join.metrics().unwrap();
+            assert_eq!(
+                metric_sum(&metrics, "adaptive_decision_reason_left_small"),
+                1
+            );
+            assert_eq!(
+                metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+                batch_bytes
+            );
+            assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+            // Only the bounds-accumulator pass ran (at `batch_bytes`);
+            // `evaluate_build_keys_tracked` rejected before evaluating.
+            let observed = observed_reserved.lock().unwrap().clone();
+            assert_eq!(
+                observed,
+                vec![batch_bytes],
+                "consolidated computed key must not be evaluated when pre-allocation try_grow fails"
+            );
+            drop(join);
+            assert_pool_returns_to_zero(&pool).await;
+        }
+
+        // 4b. Sufficient pool: `evaluate` on the consolidated batch must
+        // observe `batch_bytes + estimated_key_bytes` already reserved in the
+        // pool *during* evaluation, before post-evaluation reconciliation.
+        {
+            let pool = Arc::new(PeakTrackingMemoryPool::new(10 * 1024 * 1024));
+            let (observing_left_key, observed_reserved) =
+                PoolObservingExpr::new(Arc::clone(&base_key), Arc::clone(&pool));
+            let computed_on: JoinOn = vec![(observing_left_key, base_key)];
+            let (join, _df) = build_direct_partitioned_join(
+                make_single_partition_src(Arc::clone(&schema), vec![batch.clone()]),
+                make_single_partition_src(Arc::clone(&schema), vec![batch]),
+                computed_on,
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )?;
+            let out = execute_all_partitions(
+                &join,
+                1,
+                make_ctx(batch_bytes * 4, 8192, Some(Arc::clone(&pool)), true),
+            )
+            .await?;
+            assert_eq!(
+                out.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                n as usize
+            );
+            let metrics = join.metrics().unwrap();
+            assert_eq!(
+                metric_sum(&metrics, "adaptive_decision_reason_left_small"),
+                1
+            );
+            assert_eq!(
+                metric_sum(&metrics, "adaptive_sampled_left_bytes"),
+                batch_bytes
+            );
+            assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+            let observed = observed_reserved.lock().unwrap().clone();
+            assert_eq!(
+                observed,
+                vec![batch_bytes, batch_bytes + estimated_key_bytes],
+                "consolidated computed key evaluation must observe estimated_bytes already reserved in pool"
+            );
+            assert!(
+                metric_sum(&metrics, "build_mem_used")
+                    >= batch_bytes + computed_key_bytes,
+                "expected build_mem_used ({}) >= batch ({batch_bytes}) + computed key ({computed_key_bytes})",
+                metric_sum(&metrics, "build_mem_used")
+            );
+            drop(join);
+            assert_pool_returns_to_zero(&pool).await;
+        }
+    }
+
+    Ok(())
+}
+
+/// Direct handoff of a mixed `[Reserved(B1), Spilled(B2), Reserved(B3_unique)]`
+/// `SideBuf` into `collect_left_input`: `prefix.batches` contains only `B1`
+/// while `prefix.reservation` covers BOTH `B1` and the unique-buffer trailing
+/// `B3`. `BuildSideState::try_new_with_prefix` must seed `batches_mem_bytes`
+/// from `prefix.reservation.size()` so `concat_batches_tracked` releases the
+/// entire `prefix_mem` (including `B3`'s unique trailing reservation) and
+/// dropping `JoinLeftData` returns pool usage to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_mixed_spill_prefix_handoff_releases_prefix_mem_in_collect_left_input()
+-> Result<()> {
+    use crate::joins::hash_join::exec::collect_left_input;
+    use crate::joins::join_hash_map::JoinHashMapU32;
+    use crate::joins::utils::BuildProbeJoinMetrics;
+    use crate::metrics::Count;
+    use datafusion_common::hash_utils::RandomState;
+    use datafusion_common::utils::memory::estimate_memory_size;
+
+    let schema = left_schema_with_meta();
+    // Three independent batches with sparse keys (forces JoinHashMapU32).
+    let b1 = make_batch(
+        &schema,
+        &[Some(1), Some(1_000_000)],
+        &[Some(10), Some(11)],
+        64 * 1024,
+    );
+    let b2 = make_batch(
+        &schema,
+        &[Some(2), Some(2_000_000)],
+        &[Some(20), Some(21)],
+        64 * 1024,
+    );
+    let b3 = make_batch(
+        &schema,
+        &[Some(3), Some(3_000_000)],
+        &[Some(30), Some(31)],
+        64 * 1024,
+    );
+
+    let charge_b1 = RecordBatchMemoryCounter::new().count_batch(&b1);
+    let charge_b2 = RecordBatchMemoryCounter::new().count_batch(&b2);
+    let charge_b3 = RecordBatchMemoryCounter::new().count_batch(&b3);
+    assert!(charge_b1 > 0 && charge_b2 > 0 && charge_b3 > 0);
+
+    // Generous total pool for `collect_left_input`; a temporary blocker
+    // reservation forces only `b2` to spill during `SideBuf` retention while
+    // `b1` and `b3` stay `Reserved` with independent backing buffers.
+    let pool_limit = (charge_b1 + charge_b2 + charge_b3) * 4;
+    let pool = Arc::new(PeakTrackingMemoryPool::new(pool_limit));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let res = MemoryConsumer::new("HashJoinInput[0]").register(&pool_dyn);
+    let mut buf = SideBuf::new(res, sidebuf_test_spiller(&schema));
+
+    let retained_b1 = buf
+        .retain_batch(b1.clone(), charge_b1, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(retained_b1, charge_b1);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Reserved(_))
+    ));
+
+    // Temporarily occupy almost all remaining pool headroom so `b2` spills.
+    let blocker = MemoryConsumer::new("test_spill_blocker").register(&pool_dyn);
+    blocker.try_grow(pool_limit - pool.reserved() - charge_b2 / 2)?;
+    let retained_b2 = buf
+        .retain_batch(b2.clone(), charge_b2, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(retained_b2, charge_b2);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Spilled(_))
+    ));
+    let spill_path = match buf.retained.get(1) {
+        Some(RetainedBatch::Spilled(file)) => file
+            .path()
+            .expect("local spill file has a path")
+            .to_path_buf(),
+        Some(RetainedBatch::Reserved(_)) => {
+            panic!("expected Spilled at index 1, got Reserved")
+        }
+        None => panic!("expected retained entry at index 1, got None"),
+    };
+    assert!(spill_path.exists());
+    drop(blocker);
+
+    // `b3` has independent backing buffers and fits in memory after the spill.
+    let peek_b3 = buf.counter.peek_batch(&b3);
+    assert_eq!(peek_b3, charge_b3);
+    let retained_b3 = buf
+        .retain_batch(b3.clone(), peek_b3, RetainMode::ReservedOrSpilled)
+        .await?;
+    assert_eq!(retained_b3, charge_b3);
+    assert!(matches!(
+        buf.retained.back(),
+        Some(RetainedBatch::Reserved(_))
+    ));
+
+    // Handoff: `prefix.batches` contains only `b1`, while `prefix.reservation`
+    // covers BOTH `b1` and `b3`.
+    let empty_tail = Box::pin(VecStream::new(Arc::clone(&schema), vec![]));
+    let (prefix, tail_stream) = buf.into_prefix_and_tail(empty_tail);
+    assert_eq!(prefix.batches.len(), 1);
+    assert_eq!(prefix.reservation.size(), charge_b1 + charge_b3);
+    assert_eq!(prefix.counter.memory_usage(), charge_b1 + charge_b3);
+
+    let on_left: Vec<PhysicalExprRef> =
+        vec![Arc::new(Column::new_with_schema("k", &schema)?)];
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let join_metrics = BuildProbeJoinMetrics::new(0, &metrics_set);
+    let array_map_count = Count::new();
+
+    let left_data = collect_left_input(
+        RandomState::with_seed(0),
+        prefix,
+        tail_stream,
+        on_left,
+        join_metrics,
+        false,
+        1,
+        false,
+        Arc::new(ConfigOptions::default()),
+        NullEquality::NullEqualsNothing,
+        array_map_count.clone(),
+    )
+    .await?;
+
+    let total_rows = b1.num_rows() + b2.num_rows() + b3.num_rows();
+    assert_eq!(left_data.batch().num_rows(), total_rows);
+    assert_eq!(array_map_count.value(), 0);
+    assert!(
+        !spill_path.exists(),
+        "spill file must be deleted once collect_left_input drains the replay stream"
+    );
+
+    // While `left_data` is still live, its reservation must cover ONLY the
+    // hash map plus the consolidated batch — zero bytes leaked from `prefix_mem`
+    // (including `b3`'s unique trailing reservation).
+    let expected_map_est =
+        estimate_memory_size::<(u32, u64)>(total_rows, size_of::<JoinHashMapU32>())?
+            .saturating_add(total_rows * size_of::<u32>());
+    let consolidated_bytes =
+        RecordBatchMemoryCounter::new().count_batch(left_data.batch());
+    assert_eq!(
+        pool.reserved(),
+        expected_map_est + consolidated_bytes,
+        "prefix_mem (including trailing unique B3) must be fully released after concat_batches_tracked"
+    );
+
+    drop(left_data);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
