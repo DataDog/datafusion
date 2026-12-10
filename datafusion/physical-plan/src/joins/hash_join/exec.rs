@@ -1283,6 +1283,18 @@ impl HashJoinExec {
             .and_then(|g| g.adaptive.as_ref().map(Arc::clone))
     }
 
+    /// Returns the shared build accumulator coordinating this join's dynamic
+    /// filter, once the generation has been initialized during execution.
+    #[cfg(all(test, not(feature = "force_hash_collisions")))]
+    pub(super) fn shared_build_accumulator_for_test(
+        &self,
+    ) -> Option<Arc<SharedBuildAccumulator>> {
+        self.dynamic_filter
+            .as_ref()
+            .and_then(|df| df.generation.get())
+            .map(|g| Arc::clone(&g.accumulator))
+    }
+
     #[cfg(test)]
     pub(super) fn set_dynamic_filter_for_test(
         &mut self,
@@ -1839,9 +1851,17 @@ impl ExecutionPlan for HashJoinExec {
             Claim::Adaptive(ticket),
         ) = claim
         {
-            // Guard child `execute()` calls so a synchronous error or unwind abandons
-            // the ticket first and then obeys the detach invariant if a sibling
-            // entered `ReleasingFilter`/`SampleRight` concurrently.
+            // Guard child `execute()` calls so a synchronous error or unwind
+            // abandons the ticket first and then obeys the detach invariant.
+            //
+            // The `filter_released` branches below are unreachable under the
+            // current coordinator invariant — `ReleasingFilter` requires all
+            // `p` right EOFs, so a ticket can only be claimed fresh while
+            // `filter_released` is false — but are kept defensively in case
+            // that invariant ever changes: a sibling discharging the dynamic
+            // filter (`ReleasingFilter` before committing `SwapRight`)
+            // concurrently with this partition's child `execute()` calls
+            // would require detaching rather than canceling the slot.
             struct ExecuteGuard {
                 ticket: Option<Ticket>,
                 build_report: Option<BuildReportHandle>,

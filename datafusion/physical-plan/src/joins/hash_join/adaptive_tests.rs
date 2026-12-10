@@ -49,6 +49,8 @@ use datafusion_execution::memory_pool::{
 };
 use datafusion_execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion_expr::Operator;
+#[cfg(not(feature = "force_hash_collisions"))]
+use datafusion_physical_expr::expressions::CaseExpr;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
 };
@@ -56,14 +58,11 @@ use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalExprRef, PhysicalSortExpr,
 };
 use futures::future::join_all;
-#[cfg(not(feature = "force_hash_collisions"))]
 use futures::task::{ArcWake, waker_ref};
 use futures::{FutureExt, Stream, StreamExt};
 #[cfg(not(feature = "force_hash_collisions"))]
 use parking_lot::Mutex;
-use tokio::sync::Notify;
-#[cfg(not(feature = "force_hash_collisions"))]
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::execution_plan::{Boundedness, EmissionType};
 use crate::filter::FilterExecBuilder;
@@ -78,6 +77,8 @@ use crate::joins::hash_join::adaptive::{
     GateReleaseGuard, TestGate, install_filter_release_pause,
 };
 use crate::joins::hash_join::exec::HashJoinExec;
+#[cfg(not(feature = "force_hash_collisions"))]
+use crate::joins::hash_join::shared_bounds::completed_partitions_for_test;
 use crate::joins::hash_join::shared_bounds::{
     SharedBuildAccumulator, make_partitioned_accumulator_for_test,
 };
@@ -109,6 +110,8 @@ const SPILL_WRITE_WAIT: Duration = Duration::from_secs(2);
 struct PeakTrackingMemoryPool {
     inner: GreedyMemoryPool,
     peak: AtomicUsize,
+    #[cfg(not(feature = "force_hash_collisions"))]
+    pause_next_grow: Mutex<Option<(Arc<TestGate>, Arc<TestGate>)>>,
 }
 
 impl PeakTrackingMemoryPool {
@@ -116,6 +119,8 @@ impl PeakTrackingMemoryPool {
         Self {
             inner: GreedyMemoryPool::new(limit),
             peak: AtomicUsize::new(0),
+            #[cfg(not(feature = "force_hash_collisions"))]
+            pause_next_grow: Mutex::default(),
         }
     }
 
@@ -150,6 +155,14 @@ impl MemoryPool for PeakTrackingMemoryPool {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        #[cfg(not(feature = "force_hash_collisions"))]
+        {
+            let pause = self.pause_next_grow.lock().take();
+            if let Some((entered, resume)) = pause {
+                entered.open();
+                assert!(resume.wait_timeout(GATE_TIMEOUT));
+            }
+        }
         self.inner.try_grow(reservation, additional)?;
         self.update_peak();
         Ok(())
@@ -166,6 +179,10 @@ impl MemoryPool for PeakTrackingMemoryPool {
 
 fn is_filter_complete(filter: &DynamicFilterPhysicalExpr) -> bool {
     filter.wait_complete().now_or_never().is_some()
+}
+
+fn is_filter_unblocked_or_complete(filter: &DynamicFilterPhysicalExpr) -> bool {
+    filter.wait_unblocked().now_or_never().is_some()
 }
 
 fn is_literal_true(expr: &Arc<dyn PhysicalExpr>) -> bool {
@@ -304,24 +321,29 @@ fn adaptive_asymmetric_probe_cap_keeps_moderate_left_and_dynamic_filter() {
 
 #[test]
 fn adaptive_asymmetric_probe_cap_rejects_marginal_near_tie_swap() {
-    // The planned build side crosses the 10_000-byte threshold, so the dynamic
-    // filter is released and the planned probe side is sampled. This is a
-    // genuine near tie: the probe side's sampled bytes (9_900) are barely
-    // below the sampled left bytes (10_001), yet they still exceed the tighter
-    // 200-byte probe cap (9_900 + 1 row * 16 B effective bytes). Such a
-    // low-benefit marginal swap must be rejected.
+    // The planned build side crosses the 10_000-byte threshold, so the join
+    // enters `SampleRight` after unblocking (but not finalizing) the dynamic
+    // filter. This is a genuine near tie: the probe side's sampled bytes
+    // (9_900) are barely below the sampled left bytes (10_001), yet they still
+    // exceed the tighter 200-byte probe cap (9_900 + 1 row * 16 B effective
+    // bytes). Such a low-benefit marginal swap must be rejected.
     let (acc, coord, metrics) = make_coordinator_with_caps(1, 10_000, 200, 16, 1024);
     let t0 = coordinator_ticket(&coord, 0);
     t0.on_batch(JoinSide::Left, 10_001, 2);
     assert_eq!(coord.phase(), Phase::SampleRight);
-    assert!(coord.is_filter_released());
-    assert!(acc.is_filter_complete_for_test());
+    // Deferred finalization: the filter is unblocked but neither discharged
+    // nor completed; a later KeepLeft still publishes the real filter.
+    assert!(!coord.is_filter_released());
+    assert!(acc.is_filter_unblocked_or_complete_for_test());
+    assert!(!acc.is_filter_complete_for_test());
 
     t0.on_batch(JoinSide::Right, 9_900, 1);
     assert_eq!(
         coord.phase(),
         Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
     );
+    assert!(!coord.is_filter_released());
+    assert!(!acc.is_filter_complete_for_test());
     assert_eq!(
         metric_sum(
             &metrics.clone_inner(),
@@ -341,11 +363,17 @@ fn adaptive_asymmetric_probe_cap_swaps_within_probe_budget() {
     let t0 = coordinator_ticket(&coord, 0);
     t0.on_batch(JoinSide::Left, 20_000, 2);
     assert_eq!(coord.phase(), Phase::SampleRight);
+    // The filter is unblocked (awaitable waiters released) but still live.
+    assert!(acc.is_filter_unblocked_or_complete_for_test());
+    assert!(!acc.is_filter_complete_for_test());
 
     t0.on_batch(JoinSide::Right, 100, 5);
     assert_eq!(coord.phase(), Phase::SampleRight);
     t0.on_eof(JoinSide::Right);
+    // The final right EOF discharges and completes the filter with
+    // `lit(true)` *before* committing `SwapRight`.
     assert_eq!(coord.phase(), Phase::Decided(Decision::SwapRight));
+    assert!(coord.is_filter_released());
     assert_eq!(
         metric_sum(
             &metrics.clone_inner(),
@@ -724,8 +752,12 @@ impl Stream for VecStream {
 enum Step {
     Batch(RecordBatch),
     Wait(Arc<Notify>),
+    /// Gate backed by counted semaphore permits, which (unlike `Notify`)
+    /// cannot miss a wakeup for waiters that arrive after the gate opens.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    WaitPermits(Arc<Semaphore>),
     Sleep(Duration),
-    WaitFilterComplete(Arc<DynamicFilterPhysicalExpr>),
+    WaitFilterUnblocked(Arc<DynamicFilterPhysicalExpr>),
     NotifyThenWait {
         signal: Arc<Notify>,
         gate: Arc<Notify>,
@@ -781,9 +813,18 @@ impl Stream for ScriptedStream {
                         tokio::time::sleep(dur).await;
                     }));
                 }
-                Some(Step::WaitFilterComplete(df)) => {
+                Some(Step::WaitFilterUnblocked(df)) => {
                     self.active_fut = Some(Box::pin(async move {
-                        df.wait_complete().await;
+                        df.wait_unblocked().await;
+                    }));
+                }
+                #[cfg(not(feature = "force_hash_collisions"))]
+                Some(Step::WaitPermits(sem)) => {
+                    self.active_fut = Some(Box::pin(async move {
+                        let _ = sem
+                            .acquire_owned()
+                            .await
+                            .expect("semaphore gate should not be closed");
                     }));
                 }
                 Some(Step::NotifyThenWait { signal, gate }) => {
@@ -1148,9 +1189,13 @@ async fn adaptive_differential_parity_all_v1_join_types_and_modes() -> Result<()
                         assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
                         assert!(is_filter_complete(&adapt_df));
                         let expr = adapt_df.current()?;
+                        // Deferred finalization: RightCrossed keeps the
+                        // accumulator attached, the planned build completes, and
+                        // the REAL dynamic filter is published (the probe was
+                        // released earlier via `unblock()`, not completion).
                         assert!(
-                            is_literal_true(&expr),
-                            "expected literal true dynamic filter on RightCrossed after early release (null_eq={null_equality:?}), got {expr}"
+                            !is_literal_true(&expr),
+                            "expected the real dynamic filter on RightCrossed (null_eq={null_equality:?}), got {expr}"
                         );
                     }
                 }
@@ -1213,9 +1258,12 @@ async fn adaptive_differential_parity_slow_and_waiting_right_swaps_all_v1_types(
         let df_wait = Arc::clone(&dyn_filter);
         let rb2 = r_batch.clone();
         let rs2 = Arc::clone(&r_schema);
-        // Right waits on dynamic filter completion and then sleeps (simulating a slow
-        // pipeline-breaking right child). Releasing the filter on entering SampleRight
-        // unblocks wait_complete immediately and allows the join to swap cleanly.
+        // Right waits for initial filter readiness (not completion) and then
+        // sleeps (simulating a slow pipeline-breaking right child). The
+        // deferred left-cap crossing only *unblocks* the filter on entering
+        // `SampleRight`; `wait_unblocked()` consumers release immediately so
+        // the join can finish sampling right and swap cleanly. The filter
+        // completes with `lit(true)` at the final right EOF discharge.
         let right_adapt = Arc::new(CustomPlan::new(
             Arc::clone(&rs2),
             Partitioning::Hash(vec![Arc::clone(&on[0].1)], 1),
@@ -1223,7 +1271,7 @@ async fn adaptive_differential_parity_slow_and_waiting_right_swaps_all_v1_types(
                 Ok(Box::pin(ScriptedStream::new(
                     Arc::clone(&rs2),
                     vec![
-                        Step::WaitFilterComplete(Arc::clone(&df_wait)),
+                        Step::WaitFilterUnblocked(Arc::clone(&df_wait)),
                         Step::Sleep(Duration::from_secs(5)),
                         Step::Batch(rb2.clone()),
                     ],
@@ -2278,20 +2326,33 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
 -> Result<()> {
     let (l_schema, r_schema, on) = schemas_and_on()?;
 
-    // Case 1: Blocking consumer calling `wait_complete().await` (including both an
-    // early background waiter subscribed BEFORE `SampleRight` and a late subscriber
-    // arriving AFTER `SampleRight` starts) unblocks immediately on `SampleRight`
-    // and the join still swaps cleanly (`SwapRight`) with exact stock parity.
+    // Case 1 (SwapRight): probe consumers that block before yielding use
+    // `wait_unblocked()`, so the deferred left-cap crossing (`unblock()`, not
+    // completion) releases them — including both an early subscriber parked
+    // BEFORE `SampleRight` and the per-partition late subscribers arriving
+    // AFTER it starts. A strict `wait_complete()` subscriber stays pending
+    // while the coordinator holds `SampleRight` and only resolves when the
+    // final right EOF discharges the filter to `lit(true)` before committing
+    // `SwapRight`; the join then swaps cleanly with exact stock parity.
     {
         let p = 2;
         let dyn_filter = new_dyn_filter(&on);
-        let early_waiter = SpawnedTask::spawn({
+        let early_awaitable = SpawnedTask::spawn({
+            let df = Arc::clone(&dyn_filter);
+            async move {
+                df.wait_unblocked().await;
+            }
+        });
+        let complete_flag = Arc::new(AtomicBool::new(false));
+        let complete_flag_cl = Arc::clone(&complete_flag);
+        let strict_waiter = SpawnedTask::spawn({
             let df = Arc::clone(&dyn_filter);
             async move {
                 df.wait_complete().await;
+                complete_flag_cl.store(true, Ordering::SeqCst);
             }
         });
-        // Give the early waiter a chance to park before sampling begins.
+        // Give the early waiters a chance to park before sampling begins.
         tokio::task::yield_now().await;
 
         let left_batches = vec![make_batch(
@@ -2329,10 +2390,14 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
             Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
         )?);
 
-        // Wrap right partitions so partition 0 waits on `wait_complete()` before
-        // yielding (arriving AFTER `SampleRight` starts) while partition 1 also
-        // subscribes to `wait_complete()` after `SampleRight` starts.
+        // Wrap right partitions so each first awaits initial filter readiness
+        // via `wait_unblocked()` (released by the deferred `unblock()` on
+        // entering `SampleRight`) and then holds on a counted-permit gate, so
+        // the coordinator deterministically stays in `SampleRight` while the
+        // test asserts the strict subscriber is still blocked.
         let df_wait = Arc::clone(&dyn_filter);
+        let right_gate = Arc::new(Semaphore::new(0));
+        let right_gate_cl = Arc::clone(&right_gate);
         let rs = Arc::clone(&r_schema);
         let right_waiting = Arc::new(CustomPlan::new(
             Arc::clone(&rs),
@@ -2340,10 +2405,13 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
             move |part, ctx| {
                 let inner = right_repart.execute(part, ctx)?;
                 let df = Arc::clone(&df_wait);
+                let gate = Arc::clone(&right_gate_cl);
                 let schema = inner.schema();
                 let stream = futures::stream::once(async move {
                     // Late subscriber arriving once right sampling starts.
-                    df.wait_complete().await;
+                    df.wait_unblocked().await;
+                    let _permit =
+                        gate.acquire_owned().await.expect("gate semaphore closed");
                     inner
                 })
                 .flatten();
@@ -2367,17 +2435,40 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
         )?;
 
         let pool = Arc::new(PeakTrackingMemoryPool::new(16 * 1024 * 1024));
-        let adapt_out = execute_all_partitions(
-            &join,
-            p,
-            make_ctx(200 * 1024, 16, Some(Arc::clone(&pool)), false),
-        )
-        .await?;
-
-        tokio::time::timeout(TEST_TIMEOUT, early_waiter)
+        let task_pool = Arc::clone(&pool);
+        let join = Arc::new(join);
+        let join_cl = Arc::clone(&join);
+        let adapt_task = SpawnedTask::spawn(async move {
+            execute_all_partitions(
+                &join_cl,
+                p,
+                make_ctx(200 * 1024, 16, Some(task_pool), false),
+            )
             .await
-            .expect("early wait_complete subscriber did not unblock")
+        });
+
+        // The deferred left-cap crossing released the awaitable waiters...
+        tokio::time::timeout(TEST_TIMEOUT, early_awaitable)
+            .await
+            .expect("early wait_unblocked subscriber did not unblock on SampleRight")
             .unwrap();
+        // ...but the filter is still neither completed nor finalized: the
+        // strict waiter stays pending while right EOFs are gated off.
+        assert!(is_filter_unblocked_or_complete(&dyn_filter));
+        assert!(!is_filter_complete(&dyn_filter));
+        assert!(!complete_flag.load(Ordering::SeqCst));
+
+        // Open the gate: the right side finishes within its budget, the final
+        // right EOF discharges the filter (`lit(true)`) before `SwapRight`, and
+        // the strict waiter resolves.
+        right_gate.add_permits(p);
+        let adapt_out = adapt_task.await.expect("adaptive join task panicked")?;
+
+        tokio::time::timeout(TEST_TIMEOUT, strict_waiter)
+            .await
+            .expect("strict wait_complete subscriber did not resolve after SwapRight")
+            .unwrap();
+        assert!(complete_flag.load(Ordering::SeqCst));
         assert_eq!(
             batches_to_sort_string(&stock_out),
             batches_to_sort_string(&adapt_out)
@@ -2394,15 +2485,39 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
         assert_pool_returns_to_zero(&pool).await;
     }
 
-    // Case 2: Blocking consumer calling `wait_complete().await` unblocks on
-    // `SampleRight`, then right exceeds cap -> `KeepLeft(RightCrossed)` with filter
-    // finalized to `lit(true)`, exact stock parity, and clean accumulator detach.
+    // Case 2 (KeepLeft(RightCrossed)): consumers again await via
+    // `wait_unblocked()`; the strict `wait_complete()` subscriber stays
+    // pending for all of `SampleRight`, resolves only after the left build
+    // completes and the accumulator publishes the REAL dynamic filter, and
+    // `current()` holds that non-trivial filter (not `lit(true)`).
     #[cfg(not(feature = "force_hash_collisions"))]
     {
         let p = 2;
         let dyn_filter = new_dyn_filter(&on);
+        let complete_flag = Arc::new(AtomicBool::new(false));
+        let complete_flag_cl = Arc::clone(&complete_flag);
+        let strict_waiter = SpawnedTask::spawn({
+            let df = Arc::clone(&dyn_filter);
+            async move {
+                df.wait_complete().await;
+                complete_flag_cl.store(true, Ordering::SeqCst);
+            }
+        });
+        // Synchronizes the test with the deferred left-cap crossing (`unblock()`),
+        // so the strict-waiter assertions below run deterministically while
+        // the coordinator is still in `SampleRight`.
+        let awaitable_released = SpawnedTask::spawn({
+            let df = Arc::clone(&dyn_filter);
+            async move {
+                df.wait_unblocked().await;
+            }
+        });
+        tokio::task::yield_now().await;
+
         let rs = Arc::clone(&r_schema);
         let df_wait = Arc::clone(&dyn_filter);
+        let right_gate = Arc::new(Semaphore::new(0));
+        let right_gate_cl = Arc::clone(&right_gate);
 
         let left_batches_per_part = move |part: usize, ls: &SchemaRef| {
             let key = key_for_partition(part, p);
@@ -2413,9 +2528,9 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
                 4096,
             ))]
         };
-        let right_batches_per_part = move |part: usize, rs: &SchemaRef| {
+        let right_batches_per_part = move |part: usize, r_s: &SchemaRef| {
             let key = key_for_partition(part, p);
-            vec![Ok(make_batch(rs, &[Some(key)], &[Some(100)], 4096))]
+            vec![Ok(make_batch(r_s, &[Some(key)], &[Some(100)], 4096))]
         };
 
         let (stock_join, _) = build_direct_partitioned_join(
@@ -2430,6 +2545,9 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
         let stock_out =
             execute_all_partitions(&stock_join, p, make_ctx(0, 16, None, false)).await?;
 
+        // Right partitions first await initial filter readiness via
+        // `wait_unblocked()`, then hold on a counted-permit gate, and finally
+        // yield an over-budget batch that forces `KeepLeft(RightCrossed)`.
         let right_waiting = Arc::new(CustomPlan::new(
             Arc::clone(&rs),
             Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
@@ -2438,7 +2556,8 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
                 Ok(Box::pin(ScriptedStream::new(
                     Arc::clone(&rs),
                     vec![
-                        Step::WaitFilterComplete(Arc::clone(&df_wait)),
+                        Step::WaitFilterUnblocked(Arc::clone(&df_wait)),
+                        Step::WaitPermits(Arc::clone(&right_gate_cl)),
                         Step::Batch(make_batch(&rs, &[Some(key)], &[Some(100)], 4096)),
                     ],
                 )))
@@ -2458,31 +2577,64 @@ async fn adaptive_waiting_right_consumer_unblocks_on_sample_right_and_swaps_or_k
         )?;
 
         let pool = Arc::new(PeakTrackingMemoryPool::new(16 * 1024 * 1024));
-        let adapt_out = execute_all_partitions(
-            &adapt_join,
-            p,
-            make_ctx(1024, 16, Some(Arc::clone(&pool)), false),
-        )
-        .await?;
+        let task_pool = Arc::clone(&pool);
+        let adapt_join = Arc::new(adapt_join);
+        let adapt_join_cl = Arc::clone(&adapt_join);
+        let adapt_task = SpawnedTask::spawn(async move {
+            execute_all_partitions(
+                &adapt_join_cl,
+                p,
+                make_ctx(1024, 16, Some(task_pool), false),
+            )
+            .await
+        });
 
+        // The deferred crossing released awaitable consumers, but the strict
+        // subscriber stays pending for all of SampleRight: the right EOFs (and
+        // with them the probe-cap crossing and the left build) are gated off.
+        tokio::time::timeout(TEST_TIMEOUT, awaitable_released)
+            .await
+            .expect("awaitable release task did not unblock on SampleRight")
+            .unwrap();
+        assert!(is_filter_unblocked_or_complete(&dyn_filter));
+        assert!(!is_filter_complete(&dyn_filter));
+        assert!(!complete_flag.load(Ordering::SeqCst));
+
+        // Open the gate: the probe side crosses its cap -> RightCrossed, the
+        // planned build side is built, the accumulator publishes the REAL
+        // filter, and only then does the strict subscriber resolve.
+        right_gate.add_permits(p);
+        let adapt_out = adapt_task.await.expect("adaptive join task panicked")?;
+
+        tokio::time::timeout(TEST_TIMEOUT, strict_waiter)
+            .await
+            .expect(
+                "strict wait_complete subscriber did not resolve after the real filter was published",
+            )
+            .unwrap();
+        assert!(complete_flag.load(Ordering::SeqCst));
         assert_eq!(
             batches_to_sort_string(&stock_out),
             batches_to_sort_string(&adapt_out)
         );
         assert!(is_filter_complete(&dyn_filter));
-        assert!(is_literal_true(&dyn_filter.current()?));
+        let current = dyn_filter.current()?;
+        assert!(
+            !is_literal_true(&current),
+            "RightCrossed must publish the real dynamic filter, got {current:?}"
+        );
         let metrics = adapt_join.metrics().unwrap();
         assert_eq!(
             metric_sum(&metrics, "adaptive_decision_reason_right_crossed"),
             1
         );
         assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
-        // Late execute() after RightCrossed (post filter release) takes StockDetached
-        // cleanly without hanging or touching the discharged accumulator.
+        // Late execute() after RightCrossed takes the (still attached) Stock
+        // path cleanly without hanging: the accumulator already finalized.
         let late_stream = adapt_join.execute(0, make_ctx(1024, 16, None, false))?;
         let late_out = tokio::time::timeout(TEST_TIMEOUT, common::collect(late_stream))
             .await
-            .expect("late StockDetached partition hung after RightCrossed")?;
+            .expect("late Stock partition hung after RightCrossed")?;
         assert_eq!(late_out.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
         drop(adapt_join);
         assert_pool_returns_to_zero(&pool).await;
@@ -2713,7 +2865,7 @@ async fn adaptive_liveness_dropped_partition_in_sample_right() -> Result<()> {
         },
     ));
 
-    let (join, _) = build_direct_partitioned_join(
+    let (join, df) = build_direct_partitioned_join(
         left_plan,
         right_plan,
         on,
@@ -2755,6 +2907,12 @@ async fn adaptive_liveness_dropped_partition_in_sample_right() -> Result<()> {
         ),
         1
     );
+    // Deferred finalization: the dropped partition's accumulator slot settles
+    // as canceled while the surviving siblings build and report, so
+    // `wait_complete()` terminates cleanly with a real (permissive-routed)
+    // filter rather than hanging forever.
+    assert!(is_filter_complete(&df));
+    assert!(!is_literal_true(&df.current()?));
     Ok(())
 }
 
@@ -3014,7 +3172,7 @@ async fn adaptive_right_error_in_sample_right_replay_and_empty_inner() -> Result
             },
         ));
 
-        let (join, _) = build_direct_partitioned_join(
+        let (join, df) = build_direct_partitioned_join(
             left_plan,
             right_plan,
             on.clone(),
@@ -3041,6 +3199,11 @@ async fn adaptive_right_error_in_sample_right_replay_and_empty_inner() -> Result
             ),
             1
         );
+        // Deferred finalization: RightError keeps the accumulator attached, so
+        // the planned build still reports and `wait_complete()` terminates
+        // cleanly with the real filter instead of hanging.
+        assert!(is_filter_complete(&df));
+        assert!(!is_literal_true(&df.current()?));
     }
 
     // An empty inner build discards a right-side sampling error, matching the stock path.
@@ -3062,7 +3225,7 @@ async fn adaptive_right_error_in_sample_right_replay_and_empty_inner() -> Result
             }
         });
 
-        let (join, _) = build_direct_partitioned_join(
+        let (join, df) = build_direct_partitioned_join(
             left_plan,
             right_plan,
             on,
@@ -3087,6 +3250,9 @@ async fn adaptive_right_error_in_sample_right_replay_and_empty_inner() -> Result
             ),
             1
         );
+        // The empty-inner partition still reports its (empty) build data, so
+        // the generation finalizes and `wait_complete()` terminates cleanly.
+        assert!(is_filter_complete(&df));
     }
 
     Ok(())
@@ -3466,7 +3632,6 @@ impl Stream for PendingOnceStream {
     }
 }
 
-#[cfg(not(feature = "force_hash_collisions"))]
 struct FlagWaker {
     woken: AtomicBool,
 }
@@ -3519,7 +3684,6 @@ fn poll_until_spill_write_resolves(
     }
 }
 
-#[cfg(not(feature = "force_hash_collisions"))]
 impl ArcWake for FlagWaker {
     fn wake_by_ref(arc_self: &Arc<Self>) {
         arc_self.woken.store(true, Ordering::SeqCst);
@@ -3599,8 +3763,10 @@ async fn adaptive_forced_lost_wakeup_reloops_and_builds() -> Result<()> {
         let mut noop_cx = Context::from_waker(&noop);
         let mut guard = s1_slot_hook.lock();
         let s1 = guard.as_mut().expect("s1 must be stored before polling s0");
-        // Since RightCrossed detaches the already-released accumulator, s1 may
-        // immediately produce its output batch without waiting for p0's bounds.
+        // RightCrossed keeps s1 attached to the accumulator (deferred
+        // finalization), so s1 applies the decision, builds its left side,
+        // schedules its bounds report, and parks waiting for p0's report; the
+        // noop waker means the poll below cannot make progress past that.
         if let Poll::Ready(Some(batch)) = s1.poll_next_unpin(&mut noop_cx) {
             s1_early_hook
                 .lock()
@@ -3658,7 +3824,7 @@ async fn adaptive_forced_lost_wakeup_reloops_and_builds() -> Result<()> {
 
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_filter_releaser_paused_before_discharge_hides_sample_right_from_peer()
+async fn adaptive_filter_releaser_paused_before_discharge_hides_swap_right_from_peer()
 -> Result<()> {
     let p = 2;
     let (l_schema, r_schema, on) = schemas_and_on()?;
@@ -3697,6 +3863,10 @@ async fn adaptive_filter_releaser_paused_before_discharge_hides_sample_right_fro
     let t0 = SpawnedTask::spawn(common::collect(s0));
     let t1 = SpawnedTask::spawn(common::collect(s1));
 
+    // Both partitions crossed the left cap (SampleRight published, filter
+    // unblocked); whichever partition hits the final right EOF owns the
+    // discharge and pauses inside the pre-discharge hook.
+
     let coord_obs = Arc::clone(&coord);
     let df_obs = Arc::clone(&df);
     SpawnedTask::spawn_blocking(move || {
@@ -3705,8 +3875,12 @@ async fn adaptive_filter_releaser_paused_before_discharge_hides_sample_right_fro
             entered.wait_timeout(GATE_TIMEOUT),
             "releaser never reached pre-release hook within timeout"
         );
-        // Peers observe ReleasingFilter (not SampleRight) until all accumulator slots are discharged.
+        // Peers observe ReleasingFilter (not SwapRight) until all accumulator
+        // slots are discharged and the filter completed. The filter is
+        // unblocked (awaitable waiters released) but not yet complete.
         assert_eq!(coord_obs.phase(), Phase::ReleasingFilter);
+        assert!(coord_obs.is_filter_released());
+        assert!(is_filter_unblocked_or_complete(&df_obs));
         assert!(!is_filter_complete(&df_obs));
     })
     .await
@@ -3724,10 +3898,12 @@ async fn adaptive_filter_releaser_paused_before_discharge_hides_sample_right_fro
     assert!(is_literal_true(&df.current()?));
     assert_eq!(r0.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
     assert_eq!(r1.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    let metrics = join.metrics().unwrap();
     assert_eq!(
-        metric_sum(&join.metrics().unwrap(), "adaptive_build_swapped"),
-        p
+        metric_sum(&metrics, "adaptive_decision_reason_swap_right"),
+        1
     );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), p);
     Ok(())
 }
 
@@ -3743,10 +3919,25 @@ async fn adaptive_dropping_peer_during_filter_release_detaches_without_overwriti
         let pad = if part == 0 { 256 * 1024 } else { 16 };
         vec![Ok(make_batch(ls, &[Some(key)], &[Some(10)], pad))]
     });
-    let right_plan = vec_plan(Arc::clone(&r_schema), &on[0].1, p, move |part, rs| {
-        let key = key_for_partition(part, p);
-        vec![Ok(make_batch(rs, &[Some(key)], &[Some(20)], 16))]
-    });
+    // Partition 0's right stream holds on a counted-permit gate so partition 1
+    // deterministically hits right EOF first; opening the gate afterwards makes
+    // partition 0's right EOF the final one that owns the discharge.
+    let right_gate = Arc::new(Semaphore::new(0));
+    let right_gate_cl = Arc::clone(&right_gate);
+    let rs = Arc::clone(&r_schema);
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            let mut steps =
+                vec![Step::Batch(make_batch(&rs, &[Some(key)], &[Some(20)], 16))];
+            if part == 0 {
+                steps.insert(0, Step::WaitPermits(Arc::clone(&right_gate_cl)));
+            }
+            Ok(Box::pin(ScriptedStream::new(Arc::clone(&rs), steps)))
+        },
+    ));
 
     let (join, df) = build_direct_partitioned_join(
         left_plan,
@@ -3776,6 +3967,26 @@ async fn adaptive_dropping_peer_during_filter_release_detaches_without_overwriti
 
     let t0 = SpawnedTask::spawn(common::collect(s0));
 
+    // p0 crosses the left cap (SampleRight + unblock) and parks at its right
+    // gate; p1 wakes and drains its right side to EOF, parking on the phase
+    // watch with its right EOF recorded.
+    {
+        let mut phase_rx = coord.subscribe();
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            phase_rx.wait_for(|ph| *ph == Phase::SampleRight),
+        )
+        .await
+        .expect("coordinator did not reach SampleRight")
+        .expect("phase watch should not be closed");
+    }
+    assert!(s1.poll_next_unpin(&mut noop_cx).is_pending());
+    assert_eq!(coord.phase(), Phase::SampleRight);
+
+    // Opening the gate lets p0's right EOF become the final one; the discharge
+    // (ReleasingFilter) pauses inside the hook on p0's task thread.
+    right_gate.add_permits(1);
+
     let coord_obs = Arc::clone(&coord);
     let df_obs = Arc::clone(&df);
     SpawnedTask::spawn_blocking(move || {
@@ -3786,9 +3997,12 @@ async fn adaptive_dropping_peer_during_filter_release_detaches_without_overwriti
         );
         assert_eq!(coord_obs.phase(), Phase::ReleasingFilter);
         assert_eq!(coord_obs.accumulator_completed_partitions_for_test(), 0);
-        // Dropping p1 after filter release is reserved must detach without
-        // competing to finalize the accumulator, and must transition the
-        // coordinator to KeepLeft(Abandoned) without being overwritten by SampleRight.
+        assert!(!is_filter_complete(&df_obs));
+        // Dropping p1 once the discharge is reserved must detach without
+        // competing to finalize the accumulator (the discharger owns settling
+        // every slot, so p1's slot stays Pending here), and must transition the
+        // coordinator to KeepLeft(Abandoned) without being overwritten by the
+        // pending SwapRight commit.
         drop(s1);
         assert_eq!(coord_obs.accumulator_completed_partitions_for_test(), 0);
         assert_eq!(
@@ -3824,7 +4038,7 @@ async fn adaptive_dropping_peer_during_filter_release_detaches_without_overwriti
 
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_peer_parks_during_releasing_filter_without_consuming_tight_pool()
+async fn adaptive_swap_right_discharge_under_tight_pool_streams_left_as_probe()
 -> Result<()> {
     let p = 2;
     let peer_batches = 20;
@@ -3876,15 +4090,44 @@ async fn adaptive_peer_parks_during_releasing_filter_without_consuming_tight_poo
     let pool = Arc::new(PeakTrackingMemoryPool::new(pool_limit));
     let ctx = make_ctx(200 * 1024, 16, Some(Arc::clone(&pool)), true);
     let s0 = join.execute(0, Arc::clone(&ctx))?;
-    let mut s1 = join.execute(1, Arc::clone(&ctx))?;
+    let s1 = join.execute(1, Arc::clone(&ctx))?;
 
     let coord = join
         .adaptive_coordinator_for_test()
         .expect("adaptive coordinator should exist");
     let (entered, release_guard) = install_filter_release_pause(&coord, GATE_TIMEOUT);
 
-    // Let p0 trip the left limit and pause inside ReleasingFilter.
+    // p0 crosses the left cap (SampleRight + unblock), drains its right side to
+    // EOF, and parks on the phase watch with its right EOF recorded.
     let t0 = SpawnedTask::spawn(common::collect(s0));
+    {
+        let mut phase_rx = coord.subscribe();
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            phase_rx.wait_for(|ph| *ph == Phase::SampleRight),
+        )
+        .await
+        .expect("coordinator did not reach SampleRight")
+        .expect("phase watch should not be closed");
+    }
+
+    // p1 (20 ready 128 KiB left batches still untouched) now samples right,
+    // hits the final right EOF, and pauses inside the discharge hook on this
+    // blocking task before committing `SwapRight`. The structural proof that
+    // p1 buffered no left batch during the pause: its 20 ready 128 KiB left
+    // batches were never polled even once, and the pool stays below its
+    // limit.
+    let s1_poll = SpawnedTask::spawn_blocking(move || {
+        let mut s1 = s1;
+        let flag_waker = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let waker = waker_ref(&flag_waker);
+        let mut cx = Context::from_waker(&waker);
+        let poll = s1.poll_next_unpin(&mut cx);
+        (s1, poll, flag_waker)
+    });
+
     SpawnedTask::spawn_blocking(move || {
         assert!(
             entered.wait_timeout(GATE_TIMEOUT),
@@ -3895,41 +4138,48 @@ async fn adaptive_peer_parks_during_releasing_filter_without_consuming_tight_poo
     .unwrap();
 
     assert_eq!(coord.phase(), Phase::ReleasingFilter);
-    let reserved_before_peer = pool.reserved();
-
-    // Polling p1 during ReleasingFilter must park without polling or buffering left.
-    let flag_waker = Arc::new(FlagWaker {
-        woken: AtomicBool::new(false),
-    });
-    let waker = waker_ref(&flag_waker);
-    let mut cx = Context::from_waker(&waker);
-    assert!(s1.poll_next_unpin(&mut cx).is_pending());
-    assert!(!flag_waker.woken.load(Ordering::SeqCst));
+    // p1 entered the discharge synchronously inside its own `poll_next`, so
+    // it polled no left batch while paused: 0 child polls and a pool below
+    // its limit prove it structurally. (A byte-precise pool bound is not
+    // reliable here because arrow counts buffer *capacity*, whose allocation
+    // rounding varies with allocation history for micro batches.)
     assert_eq!(p1_left_polls.load(Ordering::SeqCst), 0);
-    assert_eq!(pool.reserved(), reserved_before_peer);
+    assert!(pool.reserved() < pool_limit);
 
-    // Even when spawned and scheduled concurrently while release is paused, p1 stays parked.
-    let t1 = SpawnedTask::spawn(common::collect(s1));
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(p1_left_polls.load(Ordering::SeqCst), 0);
-    assert_eq!(pool.reserved(), reserved_before_peer);
-
-    // Resume filter release and verify SwapRight succeeds under the tight pool.
+    // Resume the discharge and verify SwapRight succeeds under the tight pool.
     drop(release_guard);
-    let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
-        let a = t0.await.unwrap()?;
-        let b = t1.await.unwrap()?;
-        Ok::<_, DataFusionError>((a, b))
-    })
-    .await
-    .expect("tight-pool ReleasingFilter test timed out")?;
+    let (s1, poll, _flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s1_poll)
+        .await
+        .expect("tight-pool releaser poll timed out")
+        .unwrap();
+    // The poll either parked on the phase watch or already produced the first
+    // swapped-probe batch; both are healthy outcomes. Merge a consumed output
+    // batch back in so the row counts below stay exact.
+    assert!(poll.is_pending() || matches!(poll, Poll::Ready(Some(Ok(_)))));
+    let mut r1 = Vec::new();
+    if let Poll::Ready(Some(Ok(batch))) = poll {
+        r1.push(batch);
+    }
+    let t1 = SpawnedTask::spawn(common::collect(s1));
+
+    let r0 = tokio::time::timeout(TEST_TIMEOUT, t0)
+        .await
+        .expect("tight-pool peer timed out")
+        .unwrap()?;
+    r1.extend(
+        tokio::time::timeout(TEST_TIMEOUT, t1)
+            .await
+            .expect("tight-pool releaser collect timed out")
+            .unwrap()?,
+    );
 
     assert!(is_filter_complete(&df));
     assert!(is_literal_true(&df.current()?));
     assert_eq!(r0.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
     assert_eq!(r1.iter().map(|b| b.num_rows()).sum::<usize>(), peer_batches);
+    // All 20 left batches stream through as the swapped probe side, plus one
+    // final EOF poll: exactly peer_batches + 1 child polls in total.
+    assert_eq!(p1_left_polls.load(Ordering::SeqCst), peer_batches + 1);
     assert!(pool.peak_reserved() <= pool_limit);
     assert_eq!(pool.reserved(), 0);
     let metrics = join.metrics().unwrap();
@@ -3997,12 +4247,13 @@ fn collect_i32_column(batches: &[RecordBatch], name: &str) -> Vec<i32> {
     vals
 }
 
-/// Materials and drives the in-flight late-left-batch-during-`ReleasingFilter`
+/// Materials and drives the in-flight late-left-batch-during-`SampleRight`
 /// scenario: p0's second left batch returns from a gated in-flight poll after
-/// p1 already transitioned the coordinator to `ReleasingFilter`, so p0's
-/// batch is late and must be retained reserved-or-spilled without counting
-/// toward the sampling decision (never parked unreserved, never failing
-/// while the pool still has honest room).
+/// p1's crossing left batch already published `SampleRight` (deferred
+/// finalization unblocks the filter without discharging it), so p0's batch
+/// is late and must be retained reserved-or-spilled without counting toward
+/// the sampling decision (never parked unreserved, never failing while the
+/// pool still has honest room).
 #[cfg(not(feature = "force_hash_collisions"))]
 struct InflightLateLeftOutcome {
     pool: Arc<PeakTrackingMemoryPool>,
@@ -4022,7 +4273,7 @@ struct InflightLateLeftOutcome {
 }
 
 #[cfg(not(feature = "force_hash_collisions"))]
-async fn run_inflight_late_left_during_releasing_filter(
+async fn run_inflight_late_left_during_sample_right(
     pool_limit: usize,
     inflight_pad: usize,
     disable_disk: bool,
@@ -4034,10 +4285,25 @@ async fn run_inflight_late_left_during_releasing_filter(
     let p0_poll_entered = TestGate::new();
     let p0_allow_return = TestGate::new();
     let p0_allow_guard = GateReleaseGuard(Arc::clone(&p0_allow_return));
+    let p1_right_polls = Arc::new(AtomicUsize::new(0));
+    let p1_right_entered = TestGate::new();
+    let p1_right_allow = TestGate::new();
+    let p1_right_allow_guard = GateReleaseGuard(Arc::clone(&p1_right_allow));
+    // p0's right batch is also held behind a gate (an async semaphore gate:
+    // p0's manual poll must return Pending, not block its thread): after
+    // p0's late left batch resolves, its first right poll parks inside this
+    // gate instead of admitting an in-phase right sample, so the pool
+    // reservation read right afterwards reflects exactly the late left
+    // batch's retention.
+    let p0_right_gate = Arc::new(Semaphore::new(0));
 
     let p0_left_polls_cl = Arc::clone(&p0_left_polls);
     let p0_poll_entered_cl = Arc::clone(&p0_poll_entered);
     let p0_allow_return_cl = Arc::clone(&p0_allow_return);
+    let p1_right_polls_cl = Arc::clone(&p1_right_polls);
+    let p1_right_entered_cl = Arc::clone(&p1_right_entered);
+    let p1_right_allow_cl = Arc::clone(&p1_right_allow);
+    let p0_right_gate_cl = Arc::clone(&p0_right_gate);
     let ls = Arc::clone(&l_schema);
     let left_plan = Arc::new(CustomPlan::new(
         Arc::clone(&l_schema),
@@ -4046,9 +4312,10 @@ async fn run_inflight_late_left_during_releasing_filter(
             let key = key_for_partition(part, p);
             if part == 0 {
                 // Batch 0 is sampled & reserved during SampleLeft; batch 1 is
-                // returned from an in-flight poll after p1 transitions to
-                // ReleasingFilter; batch 2 remains in the left tail for
-                // SwapRight probe replay.
+                // returned from an in-flight poll after the coordinator already
+                // published `SampleRight` (and is larger than the remaining
+                // pool); batch 2 remains in the left tail for SwapRight probe
+                // replay.
                 let items = VecDeque::from(vec![
                     make_batch(&ls, &[Some(key)], &[Some(100)], 16),
                     make_batch(&ls, &[Some(key)], &[Some(101)], inflight_pad),
@@ -4070,10 +4337,46 @@ async fn run_inflight_late_left_during_releasing_filter(
             }
         },
     ));
-    let right_plan = vec_plan(Arc::clone(&r_schema), &on[0].1, p, move |part, rs| {
-        let key = key_for_partition(part, p);
-        vec![Ok(make_batch(rs, &[Some(key)], &[Some(300)], 16))]
-    });
+    let rs = Arc::clone(&r_schema);
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // p0's right batch is held behind an async semaphore gate so
+                // the manual poll parks Pending (never blocking its thread)
+                // until the harness releases it: its in-phase right sample
+                // stays out of the `reserved_after` reading.
+                Ok(Box::pin(ScriptedStream::new(
+                    Arc::clone(&rs),
+                    vec![
+                        Step::WaitPermits(Arc::clone(&p0_right_gate_cl)),
+                        Step::Batch(make_batch(&rs, &[Some(key)], &[Some(300)], 16)),
+                    ],
+                )))
+            } else {
+                // p1's right batch is held behind a blocking gate: p1 parking
+                // inside this in-flight right poll proves it already admitted
+                // (and reserved) its crossing left batch and recorded left
+                // EOF, which is the deterministic barrier for reading the
+                // pool reservation before p0's late left batch returns.
+                Ok(Box::pin(BlockingGatedPollStream {
+                    schema: Arc::clone(&rs),
+                    items: VecDeque::from(vec![make_batch(
+                        &rs,
+                        &[Some(key)],
+                        &[Some(300)],
+                        16,
+                    )]),
+                    polls: Arc::clone(&p1_right_polls_cl),
+                    gate_on_poll: 0,
+                    entered: Arc::clone(&p1_right_entered_cl),
+                    allow: Arc::clone(&p1_right_allow_cl),
+                }))
+            }
+        },
+    ));
 
     let (join, df) = build_direct_partitioned_join(
         left_plan,
@@ -4093,8 +4396,6 @@ async fn run_inflight_late_left_during_releasing_filter(
     let coord = join
         .adaptive_coordinator_for_test()
         .expect("adaptive coordinator should exist");
-    let (filter_entered, filter_release_guard) =
-        install_filter_release_pause(&coord, GATE_TIMEOUT);
 
     // Start polling p0 while phase == SampleLeft. It will reserve batch 0 and
     // pause inside its in-flight left.poll_next() for batch 1.
@@ -4124,20 +4425,39 @@ async fn run_inflight_late_left_during_releasing_filter(
     .unwrap();
     assert_eq!(coord.phase(), Phase::SampleLeft);
 
-    // Drive p1 to trip the left cap and pause inside ReleasingFilter.
+    // Now drive p1 to trip the left cap: deferred finalization publishes
+    // `SampleRight` immediately (no `ReleasingFilter` pause, no discharge) and
+    // unblocks the dynamic filter. p1 admits its crossing batch, records its
+    // left EOF, and then parks inside its gated in-flight right poll: that
+    // barrier proves the crossing batch's retention is complete, so the pool
+    // reservation read below is deterministic (exactly p0's reserved batch 0
+    // plus p1's crossing batch).
     let t1 = SpawnedTask::spawn(common::collect(s1));
     SpawnedTask::spawn_blocking(move || {
         assert!(
-            filter_entered.wait_timeout(GATE_TIMEOUT),
-            "releaser never reached pre-release hook within timeout"
+            p1_right_entered.wait_timeout(GATE_TIMEOUT),
+            "p1 never entered its gated right poll within timeout"
         );
     })
     .await
     .unwrap();
-    assert_eq!(coord.phase(), Phase::ReleasingFilter);
+    assert_eq!(coord.phase(), Phase::SampleRight);
+    assert!(!coord.is_filter_released());
+    // The coordinator publishes `SampleRight` under its lock and only then
+    // unblocks the filter outside the lock; p1 parks in its gated right poll
+    // only after both, so the unblock future is provably resolved here.
+    tokio::time::timeout(GATE_TIMEOUT, df.wait_unblocked())
+        .await
+        .expect("filter was not unblocked after entering SampleRight");
+    assert!(is_filter_unblocked_or_complete(&df));
+    assert!(!is_filter_complete(&df));
     let reserved_before = pool.reserved();
 
-    // Release p0's in-flight left batch while ReleasingFilter is active.
+    // Release p0's in-flight left batch while `SampleRight` is active: the
+    // batch is late (its side's sampling phase already ended), so it must be
+    // retained reserved-or-spilled without counting toward the sampling
+    // decision or metrics — never parked off the books, never failing while
+    // the pool still has honest room.
     drop(p0_allow_guard);
     let (s0, poll, _flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s0_poll)
         .await
@@ -4155,16 +4475,19 @@ async fn run_inflight_late_left_during_releasing_filter(
         "p0 must have polled its gated left batch exactly once more"
     );
 
-    // Resume filter release and finish both partitions.
+    // Let both partitions finish their gated right sides: both report right
+    // EOF, the final one discharges the dynamic filter (`lit(true)`) before
+    // committing `SwapRight`, and both replay their retained prefixes.
+    p0_right_gate.add_permits(1);
+    drop(p1_right_allow_guard);
     let t0 = SpawnedTask::spawn(common::collect(s0));
-    drop(filter_release_guard);
     let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
         let a = t0.await.unwrap();
         let b = t1.await.unwrap();
         (a, b)
     })
     .await
-    .expect("in-flight ReleasingFilter test timed out");
+    .expect("in-flight SampleRight test timed out");
 
     Ok(InflightLateLeftOutcome {
         pool,
@@ -4184,19 +4507,16 @@ async fn run_inflight_late_left_during_releasing_filter(
 /// sampled metrics) and replayed in exact order on SwapRight.
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_inflight_left_poll_during_releasing_filter_reserves_and_replays_swap_right()
+async fn adaptive_inflight_left_poll_during_sample_right_reserves_and_replays_swap_right()
 -> Result<()> {
     let inflight_pad = 512 * 1024;
-    let out = run_inflight_late_left_during_releasing_filter(
-        4 * 1024 * 1024,
-        inflight_pad,
-        true,
-    )
-    .await?;
+    let out =
+        run_inflight_late_left_during_sample_right(4 * 1024 * 1024, inflight_pad, true)
+            .await?;
 
     assert!(
         out.first_poll_pending,
-        "expected p0 to park in ReleasingFilter, got err {:?}",
+        "expected p0 to park in SampleRight, got err {:?}",
         out.first_poll_err
     );
     assert!(
@@ -4236,13 +4556,12 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_reserves_and_replay
 /// reservation returns to zero.
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_inflight_left_poll_during_releasing_filter_spills_and_replays_swap_right()
+async fn adaptive_inflight_left_poll_during_sample_right_spills_and_replays_swap_right()
 -> Result<()> {
     let pool_limit = 512 * 1024;
     let inflight_pad = 512 * 1024;
-    let out =
-        run_inflight_late_left_during_releasing_filter(pool_limit, inflight_pad, false)
-            .await?;
+    let out = run_inflight_late_left_during_sample_right(pool_limit, inflight_pad, false)
+        .await?;
 
     assert!(
         pool_limit - out.reserved_before < inflight_pad,
@@ -4251,7 +4570,7 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_spills_and_replays_
     );
     assert!(
         out.first_poll_pending,
-        "expected p0 to park in ReleasingFilter, got err {:?}",
+        "expected p0 to park in SampleRight, got err {:?}",
         out.first_poll_err
     );
     assert_eq!(
@@ -4293,13 +4612,12 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_spills_and_replays_
 /// off the books, and the sibling partition still completes.
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_inflight_left_poll_during_releasing_filter_without_disk_fails_cleanly()
+async fn adaptive_inflight_left_poll_during_sample_right_without_disk_fails_cleanly()
 -> Result<()> {
     let pool_limit = 512 * 1024;
     let inflight_pad = 512 * 1024;
-    let out =
-        run_inflight_late_left_during_releasing_filter(pool_limit, inflight_pad, true)
-            .await?;
+    let out = run_inflight_late_left_during_sample_right(pool_limit, inflight_pad, true)
+        .await?;
 
     assert!(
         pool_limit - out.reserved_before < inflight_pad,
@@ -4330,7 +4648,7 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_without_disk_fails_
 
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_left_build()
+async fn adaptive_inflight_left_poll_during_sample_right_replays_into_keep_left_build()
 -> Result<()> {
     let p = 2;
     let pool_limit = 4 * 1024 * 1024;
@@ -4352,6 +4670,10 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_l
         move |part, _| {
             let key = key_for_partition(part, p);
             if part == 0 {
+                // Batch 0 is sampled & reserved during SampleLeft; batch 1 is
+                // returned from an in-flight poll after the coordinator already
+                // published `SampleRight`; batch 2 remains in the left tail for
+                // the KeepLeft build replay.
                 let items = VecDeque::from(vec![
                     make_batch(&ls, &[Some(key)], &[Some(100)], 16),
                     make_batch(&ls, &[Some(key)], &[Some(101)], inflight_pad),
@@ -4398,8 +4720,6 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_l
     let coord = join
         .adaptive_coordinator_for_test()
         .expect("adaptive coordinator should exist");
-    let (filter_entered, filter_release_guard) =
-        install_filter_release_pause(&coord, GATE_TIMEOUT);
 
     let s0_poll = SpawnedTask::spawn_blocking(move || {
         let mut s0 = s0;
@@ -4426,49 +4746,72 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_l
     .await
     .unwrap();
 
+    // p1 trips the left cap (SampleRight + unblock, no pause); its over-cap
+    // right batch then decides KeepLeft(RightCrossed). The watch may coalesce
+    // transitions, so also accept an already-decided phase.
     let t1 = SpawnedTask::spawn(common::collect(s1));
-    SpawnedTask::spawn_blocking(move || {
-        assert!(
-            filter_entered.wait_timeout(GATE_TIMEOUT),
-            "releaser never reached pre-release hook within timeout"
-        );
-    })
-    .await
-    .unwrap();
-
-    assert_eq!(coord.phase(), Phase::ReleasingFilter);
-    let reserved_before = pool.reserved();
+    {
+        let mut phase_rx = coord.subscribe();
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            phase_rx.wait_for(|ph| matches!(ph, Phase::SampleRight | Phase::Decided(_))),
+        )
+        .await
+        .expect("coordinator did not leave SampleLeft")
+        .expect("phase watch should not be closed");
+    }
+    assert!(!coord.is_filter_released());
+    // Awaiting the unblock future (not just observing the phase publication)
+    // before asserting filter state: the coordinator publishes `SampleRight`
+    // under its lock and unblocks the filter afterwards, outside the lock.
+    tokio::time::timeout(GATE_TIMEOUT, df.wait_unblocked())
+        .await
+        .expect("filter was not unblocked after leaving SampleLeft");
+    assert!(is_filter_unblocked_or_complete(&df));
+    assert!(!is_filter_complete(&df));
 
     drop(p0_allow_guard);
-    let (s0, poll, flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s0_poll)
+    let (s0, poll, _flag_waker) = tokio::time::timeout(TEST_TIMEOUT, s0_poll)
         .await
         .expect("p0 in-flight poll timed out")
         .unwrap();
-    assert!(poll.is_pending());
-    assert!(!flag_waker.woken.load(Ordering::SeqCst));
+    assert!(!matches!(poll, Poll::Ready(Some(Err(_)))));
     // The late in-flight batch fits the pool, so it is retained charged to
-    // the replay reservation (excluded from decision totals and metrics, but
-    // never parked unreserved).
-    assert!(
-        pool.reserved() >= reserved_before + inflight_pad,
-        "late in-flight batch must be charged ({} -> {})",
-        reserved_before,
-        pool.reserved()
-    );
-    assert_eq!(p0_left_polls.load(Ordering::SeqCst), 2);
+    // the replay reservation (excluded from decision totals and metrics,
+    // never parked unreserved); the KeepLeft build then consumes the whole
+    // replayed prefix exactly once. A pool-delta assertion is not possible
+    // here: the same manual poll chain may already complete p0's build and
+    // bounds report, letting sibling p1 finish and free its reservations
+    // before this point (the SwapRight harness variants prove the late
+    // batch's reservation accounting deterministically instead).
+    // The gated left poll fired (batch 0 plus the gated late batch); the
+    // same manual poll chain may already drain the build tail too.
+    assert!(p0_left_polls.load(Ordering::SeqCst) >= 2);
+    // The manual poll may already have consumed the first output batch; merge
+    // it back in before collecting the rest.
+    let mut r0 = Vec::new();
+    if let Poll::Ready(Some(Ok(batch))) = poll {
+        r0.push(batch);
+    }
 
     let t0 = SpawnedTask::spawn(common::collect(s0));
-    drop(filter_release_guard);
-    let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
-        let a = t0.await.unwrap()?;
-        let b = t1.await.unwrap()?;
-        Ok::<_, DataFusionError>((a, b))
-    })
-    .await
-    .expect("in-flight ReleasingFilter KeepLeft test timed out")?;
+    r0.extend(
+        tokio::time::timeout(TEST_TIMEOUT, t0)
+            .await
+            .expect("in-flight SampleRight KeepLeft build timed out")
+            .unwrap()?,
+    );
+    let r1 = tokio::time::timeout(TEST_TIMEOUT, t1)
+        .await
+        .expect("in-flight SampleRight peer timed out")
+        .unwrap()?;
 
+    // Deferred finalization: RightCrossed keeps the accumulator attached, the
+    // planned build side is built from the reserved prefix, the unreserved
+    // in-flight batch, and the tail, and the REAL dynamic filter (not
+    // `lit(true)`) is published once both builds report.
     assert!(is_filter_complete(&df));
-    assert!(is_literal_true(&df.current()?));
+    assert!(!is_literal_true(&df.current()?));
     let mut p0_vals = collect_i32_column(&r0, "lv");
     p0_vals.sort();
     assert_eq!(p0_vals, vec![100, 101, 102]);
@@ -4480,6 +4823,167 @@ async fn adaptive_inflight_left_poll_during_releasing_filter_replays_into_keep_l
         1
     );
     assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    Ok(())
+}
+
+/// A duplicate `execute()` claim while the coordinator is still in
+/// `SampleRight` (filter unblocked but live) takes the DETACHED stock path
+/// under deferred finalization: only the original adaptive stream owns the
+/// partition's accumulator slot, so the duplicate builds and recomputes its
+/// output without reporting (and, crucially, without being able to cancel)
+/// the original's slot. The generation still finalizes the REAL dynamic
+/// filter once the original siblings report, and no stream hangs or leaks
+/// reservations.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test]
+async fn adaptive_duplicate_claim_during_sample_right_detaches_and_finalizes()
+-> Result<()> {
+    let p = 2;
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // 1 MiB byte threshold so the padded (8,192-char) left batches cross
+    // BYTES: the row cap (64 * p * batch_size = 256) is also exceeded, but
+    // byte overflow takes precedence and still enters `SampleRight` (a
+    // count-only guard crossing would keep the planned build side
+    // immediately). The tiny right batches stay far below the probe budget.
+    let left_batches_per_part = move |part: usize, ls: &SchemaRef| {
+        let key = key_for_partition(part, p);
+        let keys: Vec<Option<i32>> = std::iter::repeat_n(Some(key), 300).collect();
+        let vals: Vec<Option<i32>> = std::iter::repeat_n(Some(10), 300).collect();
+        vec![Ok(make_batch(ls, &keys, &vals, 8192))]
+    };
+    // Partition 1's right stream holds on a counted-permit gate so the
+    // coordinator stays in `SampleRight` deterministically while the test
+    // performs the duplicate `execute()`; partition 0's right stream is plain.
+    let right_gate = Arc::new(Semaphore::new(0));
+    let right_gate_cl = Arc::clone(&right_gate);
+    let rs = Arc::clone(&r_schema);
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            let mut steps =
+                vec![Step::Batch(make_batch(&rs, &[Some(key)], &[Some(100)], 16))];
+            if part == 1 {
+                steps.insert(0, Step::WaitPermits(Arc::clone(&right_gate_cl)));
+            }
+            Ok(Box::pin(ScriptedStream::new(Arc::clone(&rs), steps)))
+        },
+    ));
+
+    let stock_join = wire_join(
+        vec_plan(Arc::clone(&l_schema), &on[0].0, p, left_batches_per_part),
+        vec_plan(Arc::clone(&r_schema), &on[0].1, p, move |part, r_s| {
+            let key = key_for_partition(part, p);
+            vec![Ok(make_batch(r_s, &[Some(key)], &[Some(100)], 16))]
+        }),
+        &new_dyn_filter(&on),
+        on.clone(),
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+        PartitionMode::Partitioned,
+        false,
+    )?;
+    let stock_out =
+        execute_all_partitions(&stock_join, p, make_ctx(0, 2, None, false)).await?;
+    let stock_rows: usize = stock_out.iter().map(|b| b.num_rows()).sum();
+
+    let dyn_filter = new_dyn_filter(&on);
+    let adapt_join = wire_join(
+        vec_plan(Arc::clone(&l_schema), &on[0].0, p, left_batches_per_part),
+        right_plan,
+        &dyn_filter,
+        on.clone(),
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+        PartitionMode::Partitioned,
+        false,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(32 * 1024 * 1024));
+    let ctx = make_ctx_with(1 << 20, 2, Some(Arc::clone(&pool)), false, |_| {});
+
+    let s0 = adapt_join.execute(0, Arc::clone(&ctx))?;
+    let s1 = adapt_join.execute(1, Arc::clone(&ctx))?;
+    let t0 = SpawnedTask::spawn(common::collect(s0));
+    let t1 = SpawnedTask::spawn(common::collect(s1));
+
+    // Wait until the left crossing published `SampleRight` (partition 0's
+    // plain right side may already have hit EOF).
+    let coord = adapt_join
+        .adaptive_coordinator_for_test()
+        .expect("adaptive coordinator should exist");
+    {
+        let mut phase_rx = coord.subscribe();
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            phase_rx.wait_for(|ph| *ph == Phase::SampleRight),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "coordinator did not reach SampleRight, phase = {:?}",
+                coord.phase()
+            )
+        })
+        .expect("phase watch should not be closed");
+    }
+    assert!(is_filter_unblocked_or_complete(&dyn_filter));
+    assert!(!is_filter_complete(&dyn_filter));
+
+    // Duplicate execute of partition 0 while still in `SampleRight`: the
+    // filter has NOT been discharged (deferred finalization), but the
+    // duplicate still takes the DETACHED stock path — the original adaptive
+    // stream is the sole owner of the partition's accumulator slot.
+    let s0_dup = adapt_join.execute(0, Arc::clone(&ctx))?;
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::Duplicate))
+    );
+    assert!(!coord.is_filter_released());
+
+    // Open the gate: the adaptive originals build the planned left side,
+    // report their slots (slot 0 owned solely by the original s0 stream), and
+    // the REAL dynamic filter is published once for the whole generation.
+    // The detached duplicate merely recomputes partition 0's output.
+    right_gate.add_permits(1);
+    let t_dup = SpawnedTask::spawn(common::collect(s0_dup));
+
+    let (r0, r1, r_dup) = tokio::time::timeout(TEST_TIMEOUT, async {
+        let a = t0.await.unwrap()?;
+        let b = t1.await.unwrap()?;
+        let c = t_dup.await.unwrap()?;
+        Ok::<_, DataFusionError>((a, b, c))
+    })
+    .await
+    .expect("duplicate-claim join hung")?;
+
+    let rows0: usize = r0.iter().map(|b| b.num_rows()).sum();
+    let rows1: usize = r1.iter().map(|b| b.num_rows()).sum();
+    let rows_dup: usize = r_dup.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rows0 + rows1, stock_rows);
+    // The duplicate stock stream recomputes partition 0's output.
+    assert_eq!(rows_dup, rows0);
+    assert!(rows0 > 0);
+
+    // The generation finalized the REAL filter (not the permissive
+    // `lit(true)` a pre-decision discharge would publish), so `wait_complete()`
+    // terminated cleanly for any strict consumer.
+    assert!(is_filter_complete(&dyn_filter));
+    assert!(!is_literal_true(&dyn_filter.current()?));
+    let metrics = adapt_join.metrics().unwrap();
+    assert_eq!(
+        metric_sum(&metrics, "adaptive_decision_reason_duplicate"),
+        1
+    );
+    assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+    drop(adapt_join);
+    assert_pool_returns_to_zero(&pool).await;
     Ok(())
 }
 
@@ -4760,7 +5264,15 @@ async fn adaptive_probe_batch_larger_than_budget_falls_back() -> Result<()> {
         pool.peak_reserved()
     );
     assert!(is_filter_complete(&adapt_df));
-    assert!(is_literal_true(&adapt_df.current()?));
+    // Deferred finalization: RightCrossed keeps the accumulator attached, so
+    // the filter completes with the REAL build-side bounds once the planned
+    // left build finishes — it is never discharged to `lit(true)` on this
+    // path.
+    assert!(
+        !is_literal_true(&adapt_df.current()?),
+        "RightCrossed must publish the real dynamic filter, got {:?}",
+        adapt_df.current()?
+    );
     drop(adapt_join);
     assert_pool_returns_to_zero(&pool).await;
     Ok(())
@@ -4816,6 +5328,10 @@ async fn adaptive_probe_batch_larger_than_budget_without_disk_fails_cleanly() ->
     );
     drop(join);
     assert_pool_returns_to_zero(&pool).await;
+    // The errored partition's slot cancel settles the generation with no
+    // build data, so the still-live filter completes on its untouched
+    // placeholder (`lit(true)` in these tests) instead of hanging: deferred
+    // finalization never discharged it on this path.
     assert!(is_filter_complete(&df));
     assert!(is_literal_true(&df.current()?));
     Ok(())
@@ -5008,7 +5524,9 @@ async fn adaptive_row_count_guard_keeps_left_without_polling_right() -> Result<(
 /// Byte precedence: when the byte threshold and
 /// the batch-count guard trip on the same left batch (the 65th batch, whose
 /// padding also pushes retained bytes over the 1 MiB threshold), the byte
-/// overflow wins: the join still releases the filter, samples the probe side,
+/// overflow wins: the join still unblocks the filter (deferred finalization:
+/// the pre-`SwapRight` discharge happens later, on the final right EOF),
+/// samples the probe side,
 /// and swaps so the genuinely large build side does not stay as build.
 #[tokio::test]
 async fn adaptive_simultaneous_byte_and_count_overflow_still_swaps() -> Result<()> {
@@ -5084,6 +5602,337 @@ async fn wait_for_coordinator_phase(
     );
 }
 
+/// A duplicate `execute(0)` during `SampleRight` must not own partition 0's
+/// accumulator slot: the original adaptive stream is the slot's sole owner,
+/// so dropping the duplicate can never `cancel_pending()` the original's
+/// slot behind its back.
+///
+/// The original partition 0's left build is held pending behind a gate; the
+/// test executes and drops the duplicate during `SampleRight`, then lets
+/// partition 1 report. The filter must NOT complete until the original
+/// partition 0 reports its real build: a duplicate-canceled slot 0 would let
+/// partition 1's report alone finalize the generation early with a
+/// permissive branch for partition 0. The final predicate must carry real
+/// membership branches for BOTH partitions, which an early canceled-slot
+/// finalize could never produce (a late report cannot re-publish once
+/// completion has left `Pending`).
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_duplicate_drop_does_not_settle_original_slot_before_real_build()
+-> Result<()> {
+    let p = 2;
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    // Partition 0's left build tail is gated closed until the test opens it;
+    // its right side is gated closed so the coordinator deterministically
+    // stays in `SampleRight` while the duplicate `execute(0)` is performed.
+    let p0_left_gate = Arc::new(Semaphore::new(0));
+    let p0_right_gate = Arc::new(Semaphore::new(0));
+
+    let p0_left_gate_cl = Arc::clone(&p0_left_gate);
+    let p0_right_gate_cl = Arc::clone(&p0_right_gate);
+    let ls = Arc::clone(&l_schema);
+    let left_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&l_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // Batch 0 crosses the left cap (SampleRight + unblock); the
+                // gated tail keeps the ORIGINAL partition 0's left build
+                // pending until the test opens the gate.
+                let steps = vec![
+                    Step::Batch(make_batch(&ls, &[Some(key)], &[Some(10)], 256 * 1024)),
+                    Step::WaitPermits(Arc::clone(&p0_left_gate_cl)),
+                    Step::Batch(make_batch(&ls, &[Some(key)], &[Some(11)], 16)),
+                ];
+                Ok(Box::pin(ScriptedStream::new(Arc::clone(&ls), steps)))
+            } else {
+                Ok(Box::pin(VecStream::new(
+                    Arc::clone(&ls),
+                    vec![Ok(make_batch(&ls, &[Some(key)], &[Some(20)], 16))],
+                )))
+            }
+        },
+    ));
+    let rs = Arc::clone(&r_schema);
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // One sampled batch, then gated: partition 0's right EOF is
+                // withheld (keeping the coordinator in `SampleRight`) until
+                // after the duplicate claim.
+                let steps = vec![
+                    Step::Batch(make_batch(&rs, &[Some(key)], &[Some(100)], 16)),
+                    Step::WaitPermits(Arc::clone(&p0_right_gate_cl)),
+                ];
+                Ok(Box::pin(ScriptedStream::new(Arc::clone(&rs), steps)))
+            } else {
+                Ok(Box::pin(VecStream::new(
+                    Arc::clone(&rs),
+                    vec![Ok(make_batch(&rs, &[Some(key)], &[Some(200)], 16))],
+                )))
+            }
+        },
+    ));
+
+    let (join, df) = build_direct_partitioned_join(
+        left_plan,
+        right_plan,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(32 * 1024 * 1024));
+    let ctx = make_ctx(128 * 1024, 16, Some(Arc::clone(&pool)), false);
+    let s0 = join.execute(0, Arc::clone(&ctx))?;
+    let s1 = join.execute(1, Arc::clone(&ctx))?;
+    let t0 = SpawnedTask::spawn(common::collect(s0));
+    let t1 = SpawnedTask::spawn(common::collect(s1));
+
+    let coord = join
+        .adaptive_coordinator_for_test()
+        .expect("adaptive coordinator should exist");
+    let acc = join
+        .shared_build_accumulator_for_test()
+        .expect("shared build accumulator should exist");
+    {
+        let mut phase_rx = coord.subscribe();
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            phase_rx.wait_for(|ph| *ph == Phase::SampleRight),
+        )
+        .await
+        .expect("coordinator did not reach SampleRight")
+        .expect("phase watch should not be closed");
+    }
+    tokio::time::timeout(GATE_TIMEOUT, df.wait_unblocked())
+        .await
+        .expect("filter was not unblocked after entering SampleRight");
+
+    // Duplicate execute of partition 0 during `SampleRight`, dropped without
+    // ever polling it. If the duplicate owned the slot (the pre-fix
+    // `Claim::Stock` behavior), this drop would cancel partition 0's slot
+    // behind the original's back and settle it prematurely.
+    drop(join.execute(0, Arc::clone(&ctx))?);
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::Duplicate))
+    );
+
+    // Let both originals progress past right sampling. The original p0
+    // parks building its gated left tail; p1 builds its plain left side and
+    // reports its slot.
+    p0_right_gate.add_permits(1);
+
+    // Wait (bounded) until one slot has settled. With the single-owner fix
+    // this is exactly p1's report; if the duplicate's drop had canceled
+    // partition 0's slot, partition 1's report would settle the SECOND slot
+    // and finalize the filter early.
+    let deadline = datafusion_common::instant::Instant::now() + Duration::from_secs(5);
+    while completed_partitions_for_test(&acc) < 1 {
+        assert!(
+            datafusion_common::instant::Instant::now() < deadline,
+            "no partition reported its build within the timeout"
+        );
+        tokio::task::yield_now().await;
+    }
+    // Allow any (buggy) early finalize to land, then require the filter to
+    // still be incomplete: the original partition 0's build is gated, so
+    // nothing else may settle its slot.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !is_filter_complete(&df),
+        "filter completed while the original partition 0's build was still gated; \
+         the dropped duplicate must not own (or cancel) the original's slot"
+    );
+
+    // Open the original's gate: its build completes, it reports its real
+    // build, and only then does the generation finalize.
+    p0_left_gate.add_permits(1);
+    let r0 = tokio::time::timeout(TEST_TIMEOUT, t0)
+        .await
+        .expect("original partition 0 hung after opening its left gate")
+        .unwrap()?;
+    let r1 = tokio::time::timeout(TEST_TIMEOUT, t1)
+        .await
+        .expect("partition 1 hung after the original reported")
+        .unwrap()?;
+
+    assert!(is_filter_complete(&df));
+    // The finalized predicate carries a real membership branch for BOTH
+    // partitions. A premature finalize from a duplicate-canceled slot 0
+    // would have produced a single branch with a permissive `lit(true)`
+    // else for partition 0, and the original's late report could never
+    // re-publish.
+    let expr = df.current()?;
+    let case = expr
+        .downcast_ref::<CaseExpr>()
+        .expect("the real partitioned dynamic filter routes with a CASE");
+    assert_eq!(
+        case.when_then_expr().len(),
+        2,
+        "expected real membership branches for both partitions, got {expr:?}"
+    );
+    assert_eq!(r0.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    assert_eq!(r1.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+    assert_eq!(
+        metric_sum(
+            &join.metrics().unwrap(),
+            "adaptive_decision_reason_duplicate"
+        ),
+        1
+    );
+    assert_eq!(
+        metric_sum(&join.metrics().unwrap(), "adaptive_build_swapped"),
+        0
+    );
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// A right-side error observed during `SampleRight` on a partition whose own
+/// local left build proves the probe replay runs (nonempty build) must
+/// surface to the caller WITHOUT parking at the generation-wide bounds
+/// barrier behind unrelated still-pending sibling left builds: the erroring
+/// partition reports its build non-blocking and proceeds straight to probe
+/// replay, preserving prefix-before-error ordering.
+///
+/// Partition 0's build is nonempty and its right side errors mid-sample;
+/// partition 1's left build is held behind a gate. Partition 0's error must
+/// surface while that gate is still closed — parking behind partition 1's
+/// pending slot (the pre-fix behavior) would hang the bounded collect
+/// instead.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test]
+async fn adaptive_right_error_surfaces_before_pending_sibling_left_build() -> Result<()> {
+    let p = 2;
+    let (l_schema, r_schema, on) = schemas_and_on()?;
+
+    let p1_left_gate = Arc::new(Semaphore::new(0));
+    let p1_left_gate_cl = Arc::clone(&p1_left_gate);
+    let ls = Arc::clone(&l_schema);
+    let left_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&l_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // Nonempty build whose first batch crosses the left cap.
+                Ok(Box::pin(VecStream::new(
+                    Arc::clone(&ls),
+                    vec![Ok(make_batch(&ls, &[Some(key)], &[Some(10)], 256 * 1024))],
+                )))
+            } else {
+                // A small sampled prefix, then a gated tail: partition 1's
+                // build — and therefore its build report — stays pending
+                // until the test opens the gate.
+                let steps = vec![
+                    Step::Batch(make_batch(&ls, &[Some(key)], &[Some(20)], 16)),
+                    Step::WaitPermits(Arc::clone(&p1_left_gate_cl)),
+                    Step::Batch(make_batch(&ls, &[Some(key)], &[Some(21)], 16)),
+                ];
+                Ok(Box::pin(ScriptedStream::new(Arc::clone(&ls), steps)))
+            }
+        },
+    ));
+    let rs = Arc::clone(&r_schema);
+    let right_plan = Arc::new(CustomPlan::new(
+        Arc::clone(&r_schema),
+        Partitioning::Hash(vec![Arc::clone(&on[0].1)], p),
+        move |part, _| {
+            let key = key_for_partition(part, p);
+            if part == 0 {
+                // One matching batch is sampled (replayed before the error),
+                // then the right side errors mid-sample.
+                Ok(Box::pin(VecStream::new(
+                    Arc::clone(&rs),
+                    vec![
+                        Ok(make_batch(&rs, &[Some(key)], &[Some(100)], 16)),
+                        exec_err!("p0 right boom behind gated sibling build"),
+                    ],
+                )))
+            } else {
+                Ok(Box::pin(VecStream::new(
+                    Arc::clone(&rs),
+                    vec![Ok(make_batch(&rs, &[Some(key)], &[Some(200)], 16))],
+                )))
+            }
+        },
+    ));
+
+    let (join, df) = build_direct_partitioned_join(
+        left_plan,
+        right_plan,
+        on,
+        None,
+        JoinType::Inner,
+        None,
+        NullEquality::NullEqualsNothing,
+    )?;
+
+    let pool = Arc::new(PeakTrackingMemoryPool::new(16 * 1024 * 1024));
+    let ctx = make_ctx(128 * 1024, 16, Some(Arc::clone(&pool)), false);
+    let mut s0 = join.execute(0, Arc::clone(&ctx))?;
+    let s1 = join.execute(1, Arc::clone(&ctx))?;
+    let t1 = SpawnedTask::spawn(common::collect(s1));
+
+    // Partition 0 crosses the left cap, samples right, and hits the right
+    // error. Its own left build is nonempty, so the error must surface while
+    // partition 1's left build is still gated. Keep `s0` alive through `t1`'s
+    // completion so Drop cancellation cannot mask a missing real report.
+    let err = tokio::time::timeout(TEST_TIMEOUT, async {
+        while let Some(item) = s0.next().await {
+            if let Err(err) = item {
+                return err;
+            }
+        }
+        panic!("expected the stashed right error to surface");
+    })
+    .await
+    .expect("right error did not surface while the sibling build was gated");
+    assert!(err.to_string().contains("p0 right boom"));
+
+    // The error surfaced before partition 1's slot settled: the filter is
+    // still incomplete while the sibling gate is closed (partition 0's
+    // non-blocking report settled exactly 1 of 2 slots).
+    assert!(!is_filter_complete(&df));
+
+    // Open the sibling gate while `s0` is still alive: partition 1 finishes
+    // its build, reports, and the generation finalizes the REAL dynamic
+    // filter with both partitions' real branches (not a canceled branch for p0).
+    p1_left_gate.add_permits(1);
+    let r1 = tokio::time::timeout(TEST_TIMEOUT, t1)
+        .await
+        .expect("sibling partition hung after opening its left gate")
+        .unwrap()?;
+    assert_eq!(r1.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    assert!(is_filter_complete(&df));
+    let final_filter_str = format!("{}", df.current()?);
+    assert!(!is_literal_true(&df.current()?));
+    assert!(
+        final_filter_str.contains("WHEN 0") && final_filter_str.contains("WHEN 1"),
+        "expected both real partition branches in final filter, got: {final_filter_str}"
+    );
+    drop(s0);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(
+        metric_sum(
+            &join.metrics().unwrap(),
+            "adaptive_decision_reason_right_error"
+        ),
+        1
+    );
+    Ok(())
+}
+
 /// A late right batch forced to interleave AFTER `KeepLeft(RightCrossed)` is
 /// decided. p0's first right poll parks
 /// in-flight behind a gate; only once that poll is provably in flight does
@@ -5115,7 +5964,8 @@ async fn adaptive_late_right_after_keep_left_spills_oversized_batch() -> Result<
         move |part, _| {
             let key = key_for_partition(part, p);
             // p0 stays under the cap; p1's 256 KiB batch crosses it and makes
-            // p1 the filter releaser.
+            // p1 the left-crossing winner (which unblocks the filter without
+            // discharging it).
             let pad = if part == 0 { 16 } else { 256 * 1024 };
             Ok(Box::pin(VecStream::new(
                 Arc::clone(&ls),
@@ -5194,25 +6044,24 @@ async fn adaptive_late_right_after_keep_left_spills_oversized_batch() -> Result<
     let coord = join
         .adaptive_coordinator_for_test()
         .expect("adaptive coordinator should exist");
-    let (filter_entered, filter_release_guard) =
-        install_filter_release_pause(&coord, GATE_TIMEOUT);
 
     let t0 = SpawnedTask::spawn(common::collect(s0));
     let t1 = SpawnedTask::spawn(common::collect(s1));
 
-    // p1 crosses the left cap and pauses before discharging the filter;
-    // releasing the watcher publishes SampleRight, after which p0's stream
-    // wakes (whenever the scheduler gets to it) and enters its gated
-    // in-flight right poll.
-    SpawnedTask::spawn_blocking(move || {
-        let _release_guard = filter_release_guard;
-        assert!(
-            filter_entered.wait_timeout(GATE_TIMEOUT),
-            "releaser never reached pre-release hook within timeout"
-        );
-    })
-    .await
-    .unwrap();
+    // p1 crosses the left cap: deferred finalization publishes `SampleRight`
+    // immediately (no `ReleasingFilter` pause, no discharge) and unblocks the
+    // still-live filter. p0's stream then wakes on the phase change and
+    // enters its gated in-flight right poll.
+    {
+        let mut phase_rx = coord.subscribe();
+        tokio::time::timeout(
+            GATE_TIMEOUT,
+            phase_rx.wait_for(|ph| *ph == Phase::SampleRight),
+        )
+        .await
+        .expect("coordinator did not reach SampleRight")
+        .expect("phase watch should not be closed");
+    }
 
     // Once p0's right poll is provably in flight, release p1's crossing batch
     // strictly afterwards: p1 publishes KeepLeft(RightCrossed) before any
@@ -5271,8 +6120,15 @@ async fn adaptive_late_right_after_keep_left_spills_oversized_batch() -> Result<
         "p0's late right batch must spill against the tight pool"
     );
     assert!(pool.peak_reserved() <= pool_limit);
+    // Deferred finalization: RightCrossed keeps the accumulator attached, so
+    // the filter completes with the REAL build-side bounds once both planned
+    // left builds finish — never discharged to `lit(true)` on this path.
     assert!(is_filter_complete(&df));
-    assert!(is_literal_true(&df.current()?));
+    assert!(
+        !is_literal_true(&df.current()?),
+        "RightCrossed must publish the real dynamic filter, got {:?}",
+        df.current()?
+    );
     drop(join);
     assert_pool_returns_to_zero(&pool).await;
     Ok(())
@@ -5609,9 +6465,10 @@ async fn adaptive_crossing_probe_spill_releases_source_buffer_before_build_compl
     let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false);
     let s0 = join.execute(0, Arc::clone(&ctx))?;
 
-    // Drive the join: left crossing (ReleasingFilter -> SampleRight), the
-    // crossing probe batch (RightCrossed published, then spilled and
-    // dropped), the KeepLeft build up to the gated left tail.
+    // Drive the join: left crossing (SampleRight published, filter unblocked
+    // without discharge), the crossing probe batch (RightCrossed published,
+    // then spilled and dropped), the KeepLeft build up to the gated left
+    // tail.
     let t0 = SpawnedTask::spawn(common::collect(s0));
     tokio::time::timeout(TEST_TIMEOUT, tail_reached.notified())
         .await
@@ -5641,8 +6498,10 @@ async fn adaptive_crossing_probe_spill_releases_source_buffer_before_build_compl
         ),
         1
     );
-    assert!(is_filter_complete(&df));
-    assert!(is_literal_true(&df.current()?));
+    // Deferred finalization: the filter stays live (unblocked, never
+    // discharged) while the planned build is paused at its gated tail — it
+    // completes only once that build finishes.
+    assert!(!is_filter_complete(&df));
 
     // Resume the build tail and verify the spilled probe batch decodes back
     // with stock-equivalent output (2 build rows x 1 probe row).
@@ -5655,6 +6514,10 @@ async fn adaptive_crossing_probe_spill_releases_source_buffer_before_build_compl
     lv_vals.sort();
     assert_eq!(lv_vals, vec![10, 11]);
     assert_eq!(collect_i32_column(&out, "rv"), vec![20, 20]);
+    // The completed build published the REAL filter bounds: RightCrossed
+    // keeps the accumulator attached instead of discharging `lit(true)`.
+    assert!(is_filter_complete(&df));
+    assert!(!is_literal_true(&df.current()?));
     drop(join);
     assert_pool_returns_to_zero(&pool).await;
     Ok(())
@@ -5795,11 +6658,7 @@ fn sidebuf_spill_outside_tokio_runtime_fails_cleanly() {
             batch,
             charge,
             RetainMode::ReservedOrSpilled,
-            PendingAdmission {
-                bytes: charge,
-                count_sampled: false,
-                owns_filter_release: false,
-            },
+            PendingAdmission::Uncounted,
         )
         .expect_err("a spill attempt outside a Tokio runtime must fail cleanly");
     assert!(
@@ -5813,20 +6672,179 @@ fn sidebuf_spill_outside_tokio_runtime_fails_cleanly() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// The partition that wins the left byte-crossing release and then fails its
-/// own retention must still discharge the dynamic filter: a sibling waiting
-/// on filter completion can never hang, and it must keep making progress
-/// once the errored releaser abandons the coordinator. The errored stream is
-/// held alive (not dropped) past the assertions.
-///
-/// Here the winner's crossing left batch (800 KiB) cannot fit the 512 KiB
-/// pool and the disk manager is disabled, so its single-batch spill write
-/// fails; the winner owns the discharge without `SampleRight` ever being
-/// published, and the sibling builds the planned left side under the
-/// terminal `KeepLeft(Abandoned)` decision.
+/// A left spill can start probe sampling only after it finishes, and only if
+/// no sibling has abandoned sampling in the meantime.
+#[tokio::test]
+async fn adaptive_left_spill_completion_respects_phase() -> Result<()> {
+    for abandon in [false, true] {
+        let (acc, coord, _) = make_coordinator_with_caps(2, 1024, 1024, 16, 16);
+        let winner = coordinator_ticket(&coord, 0);
+        let peer = coordinator_ticket(&coord, 1);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let schema = left_schema_with_meta();
+        let mut buf = SideBuf::new(
+            MemoryConsumer::new("left").register(&pool),
+            sidebuf_test_spiller(&schema),
+        );
+        let batch = make_batch(&schema, &[Some(1)], &[Some(2)], 8 * 1024);
+        let bytes = RecordBatchMemoryCounter::new().count_batch(&batch);
+        winner.admit_batch(JoinSide::Left, &mut buf, batch)?;
+        assert_eq!(coord.phase(), Phase::RetainingLeft);
+        assert!(!acc.is_filter_unblocked_or_complete_for_test());
+        if abandon {
+            peer.abandon(Reason::Abandoned);
+        }
+        let sampled =
+            futures::future::poll_fn(|cx| winner.poll_admission(&mut buf, cx)).await?;
+        assert_eq!(sampled, Some(bytes));
+        assert!(matches!(
+            buf.retained.front(),
+            Some(RetainedBatch::Spilled(_))
+        ));
+        if abandon {
+            assert_eq!(
+                coord.phase(),
+                Phase::Decided(Decision::KeepLeft(Reason::Abandoned))
+            );
+            assert!(!acc.is_filter_unblocked_or_complete_for_test());
+        } else {
+            assert_eq!(coord.phase(), Phase::SampleRight);
+            assert!(acc.is_filter_unblocked_or_complete_for_test());
+        }
+        assert!(!coord.is_filter_released());
+        assert!(!acc.is_filter_complete_for_test());
+    }
+    Ok(())
+}
+
+/// Give a sibling with a ready probe input a turn exactly when the crossing
+/// build batch asks the pool for memory, but before the pool grants it.
 #[cfg(not(feature = "force_hash_collisions"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adaptive_failing_left_crossing_releaser_discharges_filter_and_sibling_progresses()
+async fn adaptive_crossing_left_reserves_before_peer_samples_right() -> Result<()> {
+    const LARGE: usize = 80 * 1024;
+    const SMALL: usize = 64;
+    let (ls, rs, on) = schemas_and_on()?;
+    let input = |schema, key: &PhysicalExprRef, large_partition, base: i32| {
+        vec_plan(schema, key, 2, move |p, schema| {
+            let bytes = if p == large_partition { LARGE } else { SMALL };
+            // Two i32 columns and two i32 string offsets; all remaining
+            // bytes are live string data, not capacity lost on spill replay.
+            let len = bytes - 4 * size_of::<i32>();
+            let pad = StringArray::new(
+                arrow::buffer::OffsetBuffer::new(vec![0, len as i32].into()),
+                vec![b'x'; len].into(),
+                None,
+            );
+            let batch = RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![key_for_partition(p, 2)])),
+                    Arc::new(Int32Array::from(vec![base + p as i32])),
+                    Arc::new(pad),
+                ],
+            )
+            .unwrap();
+            assert_eq!(RecordBatchMemoryCounter::new().count_batch(&batch), bytes);
+            vec![Ok(batch)]
+        })
+    };
+    let left = input(ls, &on[0].0, 0, 10);
+    let right = input(Arc::clone(&rs), &on[0].1, 1, 20);
+    let df = new_dyn_filter(&on);
+    // Do not coalesce the one-row probe batches into larger backing buffers.
+    let right = FilterExecBuilder::new(Arc::clone(&df) as _, right)
+        .with_batch_size(1)
+        .build()?;
+    let mut join = HashJoinExec::try_new(
+        left,
+        Arc::new(right),
+        on,
+        None,
+        &JoinType::Inner,
+        Some(vec![1, 4]),
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    join.set_dynamic_filter_for_test(Arc::clone(&df));
+    let pool = Arc::new(PeakTrackingMemoryPool::new(128 * 1024));
+    let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false);
+    let mut s0 = join.execute(0, Arc::clone(&ctx))?;
+    let mut s1 = join.execute(1, ctx)?;
+    let coord = join.adaptive_coordinator_for_test().unwrap();
+
+    let entered = TestGate::new();
+    let resume = GateReleaseGuard(TestGate::new());
+    *pool.pause_next_grow.lock() = Some((Arc::clone(&entered), Arc::clone(&resume.0)));
+    let p0 = SpawnedTask::spawn_blocking(move || {
+        assert!(s0.next().now_or_never().is_none());
+        s0
+    });
+    assert!(entered.wait_timeout(GATE_TIMEOUT));
+    assert!(s1.next().now_or_never().is_none());
+    assert_eq!(pool.reserved(), 0, "the peer must not reserve the probe");
+    assert_eq!(coord.phase(), Phase::RetainingLeft);
+    assert!(!is_filter_unblocked_or_complete(&df));
+
+    drop(resume);
+    let s0 = p0.await.unwrap();
+    assert_eq!(coord.phase(), Phase::SampleRight);
+    assert_eq!(pool.reserved(), LARGE + SMALL);
+    assert!(is_filter_unblocked_or_complete(&df));
+    assert!(s1.next().now_or_never().is_none());
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
+    );
+    assert!(!coord.is_filter_released());
+    assert!(!is_filter_complete(&df));
+
+    let (out0, out1) = tokio::time::timeout(
+        TEST_TIMEOUT,
+        futures::future::try_join(common::collect(s0), common::collect(s1)),
+    )
+    .await
+    .expect("KeepLeft build and probe replay must finish")?;
+    for (p, out) in [out0, out1].into_iter().enumerate() {
+        assert_eq!(collect_i32_column(&out, "lv"), vec![10 + p as i32]);
+        assert_eq!(collect_i32_column(&out, "rv"), vec![20 + p as i32]);
+    }
+    let metrics = join.metrics().unwrap();
+    assert_eq!(metrics.spill_count(), Some(1));
+    assert_eq!(
+        metrics
+            .sum(|m| m.partition() == Some(1)
+                && matches!(m.value(), crate::metrics::MetricValue::SpillCount(_)))
+            .unwrap()
+            .as_usize(),
+        1
+    );
+    assert!(is_filter_complete(&df));
+    let keys = [
+        Some(key_for_partition(0, 2)),
+        Some(key_for_partition(1, 2)),
+        Some(-1),
+    ];
+    let probe = make_batch(&rs, &keys, &keys, 0);
+    let mask = df.evaluate(&probe)?.into_array(keys.len())?;
+    assert_eq!(
+        datafusion_common::cast::as_boolean_array(&mask)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![Some(true), Some(true), Some(false)]
+    );
+    drop(join);
+    assert_pool_returns_to_zero(&pool).await;
+    Ok(())
+}
+
+/// A failed spill of the left crossing batch must abandon sampling without
+/// releasing the filter. The sibling can then publish its real build bounds
+/// even while the caller holds the errored stream alive.
+#[cfg(not(feature = "force_hash_collisions"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_failing_left_crossing_winner_abandons_and_sibling_finalizes()
 -> Result<()> {
     let p = 2;
     let (l_schema, r_schema, on) = schemas_and_on()?;
@@ -5873,29 +6891,18 @@ async fn adaptive_failing_left_crossing_releaser_discharges_filter_and_sibling_p
     let mut s0 = join.execute(0, Arc::clone(&ctx))?;
     let s1 = join.execute(1, Arc::clone(&ctx))?;
 
-    // Drive both partitions: p0 wins the release claim and its spill write
-    // fails (disk disabled), so its stream surfaces the terminal error. The
-    // errored stream is never dropped here: it is held alive past the
-    // assertions below.
-    let (r0, r1) = tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut r0: Result<Vec<RecordBatch>> = Ok(vec![]);
-        while let Some(item) = s0.next().await {
-            match item {
-                Ok(batch) => r0.as_mut().unwrap().push(batch),
-                Err(err) => {
-                    r0 = Err(err);
-                    break;
-                }
-            }
-        }
-        let r1 = common::collect(s1).await;
-        (r0, r1)
-    })
-    .await
-    .expect("failing releaser test timed out");
-
-    // The errored releaser stream surfaced the clean disk-disabled error.
-    let err = r0.expect_err("the failing releaser must error cleanly");
+    let coord = join.adaptive_coordinator_for_test().unwrap();
+    let err = tokio::time::timeout(TEST_TIMEOUT, s0.next())
+        .await
+        .expect("crossing spill must resolve")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        coord.phase(),
+        Phase::Decided(Decision::KeepLeft(Reason::Abandoned))
+    );
+    assert!(!coord.is_filter_released());
+    assert!(!is_filter_unblocked_or_complete(&df));
     assert!(
         err.to_string().contains("DiskManager is disabled"),
         "expected clean disk-disabled resource error, got: {err}"
@@ -5906,18 +6913,20 @@ async fn adaptive_failing_left_crossing_releaser_discharges_filter_and_sibling_p
         "error should name the trailing-batch spill attempt, got: {err}"
     );
 
-    // The dynamic filter was discharged by the claimant even though its own
-    // retention failed: it completes at `lit(true)` (no waiter can hang),
-    // while `SampleRight` was never published.
+    let r1 = tokio::time::timeout(TEST_TIMEOUT, common::collect(s1))
+        .await
+        .expect("sibling must build without waiting for the failed stream to drop")?;
     assert!(
         is_filter_complete(&df),
-        "the failing releaser must still discharge the dynamic filter"
+        "the sibling's build must settle the generation and complete the filter"
     );
-    assert!(is_literal_true(&df.current()?));
+    assert!(
+        !is_literal_true(&df.current()?),
+        "the completed filter must carry the sibling's real build bounds"
+    );
 
     // The sibling keeps making progress: it builds the planned left side and
     // produces its matched rows.
-    let r1 = r1?;
     assert_eq!(collect_i32_column(&r1, "lv"), vec![200]);
     assert_eq!(collect_i32_column(&r1, "rv"), vec![300]);
 
@@ -5925,26 +6934,24 @@ async fn adaptive_failing_left_crossing_releaser_discharges_filter_and_sibling_p
     assert_eq!(
         metric_sum(&metrics, "adaptive_decision_reason_abandoned"),
         1,
-        "the failing releaser's terminal cleanup abandons the coordinator"
+        "the failed spill's terminal cleanup abandons the coordinator"
     );
     assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
     assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
 
-    // The errored stream is held alive above; dropping it and the join frees
-    // every reservation.
+    // Terminal cleanup does not depend on dropping the errored stream.
     drop(join);
     assert_pool_returns_to_zero(&pool).await;
     Ok(())
 }
 
-/// Dropping the winning releaser's stream while its single-batch spill write
-/// is still queued behind a fully-occupied blocking pool must reclaim the
-/// queued batch immediately: its real backing allocation is freed before
-/// any blocking worker becomes available, the claimed filter release is
-/// still discharged (so filter waiters can never hang) without `SampleRight`
-/// ever being published, and the sibling partition finishes under the
-/// terminal `KeepLeft(Abandoned)` decision. Afterwards the aborted write
-/// leaves no spill file and no pool reservation behind.
+/// Dropping the left-crossing winner's stream while its single-batch spill
+/// write is still queued behind a fully-occupied blocking pool must reclaim
+/// the queued batch immediately: its real backing allocation is freed before
+/// any blocking worker becomes available, the filter remains blocked, and
+/// the sibling partition finishes under the terminal `KeepLeft(Abandoned)`
+/// decision, completing the filter with its REAL build bounds. Afterwards
+/// the aborted write leaves no spill file and no pool reservation behind.
 ///
 /// The runtime exposes a single blocking worker, which a gate task occupies
 /// before the winner is polled into its pending spill write, so the write
@@ -5954,7 +6961,7 @@ async fn adaptive_failing_left_crossing_releaser_discharges_filter_and_sibling_p
 /// bytes is observable, and the batch is constructed lazily so the dropped
 /// stream owns the only strong reference to it.
 #[test]
-fn adaptive_dropping_pending_spill_releaser_reclaims_queued_batch_immediately() {
+fn adaptive_dropping_pending_spill_winner_reclaims_queued_batch_immediately() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(1)
@@ -6019,25 +7026,24 @@ fn adaptive_dropping_pending_spill_releaser_reclaims_queued_batch_immediately() 
             // file if it ever ran.
             let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false);
             let mut s0 = join.execute(0, Arc::clone(&ctx))?;
-            let s1 = join.execute(1, Arc::clone(&ctx))?;
+            let mut s1 = join.execute(1, Arc::clone(&ctx))?;
 
             // Occupy the sole blocking worker before any spill write can be
             // spawned, so the winner's write task is deterministically queued
             // behind it.
             let gate_entered = Arc::new(Barrier::new(2));
-            let gate_release = Arc::new(Barrier::new(2));
+            // Dropping the sender also releases the worker on assertion failure.
+            let (gate_release, release) = std::sync::mpsc::channel::<()>();
             let gate_task = {
                 let entered = Arc::clone(&gate_entered);
-                let release = Arc::clone(&gate_release);
                 SpawnedTask::spawn_blocking(move || {
                     entered.wait();
-                    release.wait();
+                    let _ = release.recv();
                 })
             };
             gate_entered.wait();
 
-            // Poll the winner once: its crossing left batch is admitted
-            // (claiming the filter release) and its spill write is queued
+            // Poll the winner once: its crossing left spill write is queued
             // behind the occupied worker, so the stream parks pending.
             let noop = futures::task::noop_waker();
             let mut cx = Context::from_waker(&noop);
@@ -6053,13 +7059,15 @@ fn adaptive_dropping_pending_spill_releaser_reclaims_queued_batch_immediately() 
                 !allocation_dropped.load(Ordering::SeqCst),
                 "the queued spill payload must still be alive before the stream is dropped"
             );
-            assert!(
-                !is_filter_complete(&df),
-                "the claimed release must still be pending while the write is queued"
-            );
-
-            // Drop the winning stream mid-write, without polling it again.
+            // Park the peer on the phase watch; only abandoning the queued
+            // winner can wake it since the blocking worker is still occupied.
+            assert!(!is_filter_unblocked_or_complete(&df));
+            let flag = Arc::new(FlagWaker { woken: AtomicBool::new(false) });
+            let peer_waker = waker_ref(&flag);
+            assert!(s1.poll_next_unpin(&mut Context::from_waker(&peer_waker)).is_pending());
+            assert!(!flag.woken.load(Ordering::SeqCst));
             drop(s0);
+            assert!(flag.woken.load(Ordering::SeqCst));
 
             // The queued batch's real backing bytes were reclaimed
             // immediately, even though the sole blocking worker is still
@@ -6070,22 +7078,23 @@ fn adaptive_dropping_pending_spill_releaser_reclaims_queued_batch_immediately() 
                 "dropping the stream must reclaim the queued spill payload's \
                  backing bytes before the blocking worker becomes available"
             );
-            // The claimed filter release was still discharged (no waiter
-            // can hang) without `SampleRight` ever being published: the
-            // filter completes discharged to `lit(true)` rather than with
-            // real bounds.
-            assert!(is_filter_complete(&df));
-            assert!(is_literal_true(&df.current()?));
+            // The dropped winner canceled only its slot. The sibling still
+            // owns the build report that will complete the blocked filter.
+            assert!(!is_filter_unblocked_or_complete(&df));
 
             // The sibling finishes under the terminal `KeepLeft(Abandoned)`
             // decision while the blocking worker is still occupied: it
-            // builds its small planned left side, probes through the
-            // discharged filter, and produces its matched row.
+            // builds its small planned left side, probes through the real
+            // filter, and produces its matched row.
             let r1 = tokio::time::timeout(TEST_TIMEOUT, common::collect(s1))
                 .await
                 .expect("sibling must complete while the blocking worker is occupied")?;
             assert_eq!(collect_i32_column(&r1, "lv"), vec![100]);
             assert_eq!(collect_i32_column(&r1, "rv"), vec![300]);
+            // The sibling's build settles the generation: the filter completes
+            // with the REAL build bounds (never discharged to `lit(true)`).
+            assert!(is_filter_complete(&df));
+            assert!(!is_literal_true(&df.current()?));
 
             let metrics = join.metrics().unwrap();
             assert_eq!(
@@ -6104,12 +7113,242 @@ fn adaptive_dropping_pending_spill_releaser_reclaims_queued_batch_immediately() 
             // Release the sole blocking worker: the aborted write task
             // leaves the queue (cancelled without running) and leaves no
             // file or reservation behind.
-            gate_release.wait();
+            drop(gate_release);
             gate_task
                 .join()
                 .await
                 .expect("gate task must not panic");
             drop(join);
+            assert_pool_returns_to_zero(&pool).await;
+            Ok::<(), DataFusionError>(())
+        })
+        .unwrap();
+}
+
+/// Partial-startup teardown must not strand a strict `wait_complete()`
+/// waiter on the dynamic filter: a two-partition join executes only
+/// partition 0, which crosses its adaptive left byte threshold but cannot
+/// unblock the filter yet: it parks in a pending single-batch
+/// spill write queued behind an occupied blocking worker. Dropping that
+/// stream and the `HashJoinExec` without ever starting partition 1 leaves
+/// partition 1's accumulator slot `Pending`: nobody settles it, so the
+/// generation can never finalize and no watch-channel closure releases the
+/// waiter either (the strict subscriber's filter reference keeps the sender
+/// alive). The accumulator's last-owner drop must complete the filter
+/// (`mark_complete()`), promptly resolving the strict waiter holding the
+/// `DynamicFilterPhysicalExpr` even though no build ever reported — the
+/// completed filter keeps its untouched placeholder expression, and
+/// completion also releases `wait_unblocked()` consumers.
+/// The occupied blocking worker is released through a drop-safe
+/// gate guard so a failed assertion can never hang the
+/// single-blocking-worker test runtime.
+#[test]
+fn adaptive_partial_startup_teardown_completes_strict_filter_waiter() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("failed to build the single-blocking-worker test runtime");
+    runtime
+        .block_on(async {
+            let p = 2;
+            let (l_schema, r_schema, on) = schemas_and_on()?;
+
+            // p0: a single ~576 KiB tracked left batch (crosses the 16 KiB
+            // threshold and cannot fit the 512 KiB pool, so its retention
+            // goes through a pending single-batch spill write). p1: one
+            // small left batch — but partition 1 is NEVER executed below, so
+            // its accumulator slot stays `Pending` for the entire test.
+            let allocation_dropped = Arc::new(AtomicBool::new(false));
+            let batch_constructed = Arc::new(AtomicBool::new(false));
+            let ls = Arc::clone(&l_schema);
+            let dropped_in_plan = Arc::clone(&allocation_dropped);
+            let constructed_in_plan = Arc::clone(&batch_constructed);
+            let left_plan = Arc::new(CustomPlan::new(
+                Arc::clone(&l_schema),
+                Partitioning::Hash(vec![Arc::clone(&on[0].0)], p),
+                move |part, _| {
+                    let ls = Arc::clone(&ls);
+                    if part == 0 {
+                        let dropped = Arc::clone(&dropped_in_plan);
+                        let constructed = Arc::clone(&constructed_in_plan);
+                        Ok(Box::pin(LazyFirstPollBatchStream {
+                            schema: Arc::clone(&ls),
+                            make_batch: Some(Box::new(move || {
+                                constructed.store(true, Ordering::SeqCst);
+                                make_tracked_pad_batch(&ls, &dropped)
+                            })),
+                        }))
+                    } else {
+                        Ok(Box::pin(VecStream::new(
+                            Arc::clone(&ls),
+                            vec![Ok(make_batch(&ls, &[Some(1)], &[Some(100)], 16))],
+                        )))
+                    }
+                },
+            ));
+            // Both right partitions carry the same fixed key, so the (never
+            // executed) sibling would have matched its own left row without
+            // depending on hash routing.
+            let right_plan = vec_plan(Arc::clone(&r_schema), &on[0].1, p, |_, rs| {
+                vec![Ok(make_batch(rs, &[Some(1)], &[Some(300)], 16))]
+            });
+
+            let (join, df) = build_direct_partitioned_join(
+                left_plan,
+                right_plan,
+                on,
+                None,
+                JoinType::Inner,
+                None,
+                NullEquality::NullEqualsNothing,
+            )?;
+
+            let pool = Arc::new(PeakTrackingMemoryPool::new(512 * 1024));
+            // The disk manager is enabled: the spill write would create a
+            // file if it ever ran.
+            let ctx = make_ctx(16 * 1024, 16, Some(Arc::clone(&pool)), false);
+            // Execute ONLY partition 0: partition 1's accumulator slot stays
+            // `Pending`, and no sibling build can ever settle the generation.
+            let mut s0 = join.execute(0, Arc::clone(&ctx))?;
+
+            // Park a strict `wait_complete()` waiter holding its own filter
+            // reference, like a probe-side consumer that gates on the final
+            // value: it must stay pending while the generation is live and
+            // resolve once the abandoned accumulator loses its last owner.
+            let complete_flag = Arc::new(AtomicBool::new(false));
+            let complete_flag_cl = Arc::clone(&complete_flag);
+            let strict_waiter = SpawnedTask::spawn({
+                let df = Arc::clone(&df);
+                async move {
+                    df.wait_complete().await;
+                    complete_flag_cl.store(true, Ordering::SeqCst);
+                }
+            });
+            // Give the strict waiter a chance to park before the teardown.
+            tokio::task::yield_now().await;
+
+            // Occupy the sole blocking worker before any spill write can be
+            // spawned, so the winner's write task is deterministically queued
+            // behind it.
+            let gate_entered = Arc::new(Barrier::new(2));
+            let gate_release = Arc::new(Barrier::new(2));
+            let gate_released = Arc::new(AtomicBool::new(false));
+            let gate_task = {
+                let entered = Arc::clone(&gate_entered);
+                let release = Arc::clone(&gate_release);
+                SpawnedTask::spawn_blocking(move || {
+                    entered.wait();
+                    release.wait();
+                })
+            };
+            gate_entered.wait();
+
+            // Drop-safe gate release: even if an assertion below fails before
+            // the explicit release, dropping this guard opens the gate exactly
+            // once so the occupied blocking worker (and with it the test
+            // runtime) can never hang on teardown. The gate task is already
+            // parked at `release.wait()`, so the guard's own wait returns
+            // promptly.
+            struct ReleaseGateOnDrop {
+                release: Arc<Barrier>,
+                released: Arc<AtomicBool>,
+            }
+            impl Drop for ReleaseGateOnDrop {
+                fn drop(&mut self) {
+                    if !self.released.swap(true, Ordering::SeqCst) {
+                        self.release.wait();
+                    }
+                }
+            }
+            let gate_guard = ReleaseGateOnDrop {
+                release: Arc::clone(&gate_release),
+                released: Arc::clone(&gate_released),
+            };
+
+            // Poll the winner once: its crossing left spill write is queued
+            // behind the occupied worker, so the stream parks pending.
+            let noop = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&noop);
+            assert!(
+                s0.poll_next_unpin(&mut cx).is_pending(),
+                "the winner must park on its queued spill write"
+            );
+            assert!(
+                batch_constructed.load(Ordering::SeqCst),
+                "the winner's crossing left batch must have been admitted"
+            );
+            assert!(
+                !allocation_dropped.load(Ordering::SeqCst),
+                "the queued spill payload must still be alive before the stream is dropped"
+            );
+            // Neither unblock nor completion was published: the crossing
+            // batch is not retained, and partition 1 never starts.
+            assert!(!is_filter_unblocked_or_complete(&df));
+            assert!(
+                !is_filter_complete(&df),
+                "the filter must stay live while the write is queued and partition 1 never starts"
+            );
+            assert!(!complete_flag.load(Ordering::SeqCst));
+
+            // Partial-startup teardown: drop the winner mid-write, without
+            // polling it again and without ever starting partition 1.
+            drop(s0);
+            assert!(
+                allocation_dropped.load(Ordering::SeqCst),
+                "dropping the stream must reclaim the queued spill payload's backing bytes"
+            );
+            // The filter is still live here: the dropped winner's slot
+            // canceled at the stream drop, but the `HashJoinExec` still pins
+            // the generation through its build-generation reference.
+            assert!(!is_filter_complete(&df));
+            let metrics = join.metrics().unwrap();
+            assert_eq!(
+                metric_sum(&metrics, "adaptive_decision_reason_abandoned"),
+                1,
+                "the dropped winner's ticket must abandon the coordinator"
+            );
+            assert_eq!(metric_sum(&metrics, "adaptive_build_swapped"), 0);
+            assert_eq!(metric_sum(&metrics, "adaptive_right_sampled"), 0);
+            assert_eq!(
+                metrics.spill_count().unwrap_or(0),
+                0,
+                "the aborted spill write must never create a spill file"
+            );
+
+            // Drop the join too: the accumulator loses its LAST owner while
+            // its generation is still incomplete (partition 1's slot is
+            // `Pending`), so only its drop can complete the filter.
+            drop(join);
+
+            // The strict waiter resolves promptly after the teardown: the
+            // abandoned accumulator's last-owner drop completed the filter,
+            // whose expression keeps the untouched placeholder (no build ever
+            // reported, so nothing was published).
+            tokio::time::timeout(TEST_TIMEOUT, strict_waiter)
+                .await
+                .expect(
+                    "strict wait_complete subscriber must resolve after \
+                     partial-startup teardown",
+                )
+                .unwrap();
+            assert!(complete_flag.load(Ordering::SeqCst));
+            assert!(is_filter_complete(&df));
+            assert!(is_literal_true(&df.current()?));
+
+            // Release the sole blocking worker (the drop-safe guard already
+            // covers the failure path): the aborted write task leaves the
+            // queue (cancelled without running) and leaves no file or
+            // reservation behind.
+            if !gate_released.swap(true, Ordering::SeqCst) {
+                gate_release.wait();
+            }
+            gate_task
+                .join()
+                .await
+                .expect("gate task must not panic");
+            drop(gate_guard);
             assert_pool_returns_to_zero(&pool).await;
             Ok::<(), DataFusionError>(())
         })
@@ -6128,7 +7367,7 @@ async fn adaptive_in_phase_right_sample_never_spills_it_fails_with_pool_error()
     let (l_schema, r_schema, on) = schemas_and_on()?;
 
     // Left: one ~512 KiB batch crossing the 256 KiB threshold (the winner
-    // reserves ~512 KiB of the 640 KiB pool and releases the filter). The
+    // reserves ~512 KiB of the 640 KiB pool and unblocks the filter). The
     // right child passes through a `FilterExec`, whose output batches carry
     // ~64 KiB of default-capacity buffer overhead beyond the raw pads, so
     // the pads are chosen large enough for that overhead to be immaterial.
@@ -6169,8 +7408,11 @@ async fn adaptive_in_phase_right_sample_never_spills_it_fails_with_pool_error()
         "an in-phase right sample must never spill, got: {err_str}"
     );
 
-    // The filter was released and discharged by the left winner before the
-    // failing right sample.
+    // The left winner unblocked the filter (deferred finalization: no
+    // discharge) before the failing right sample; the errored partition's
+    // slot cancel settles the generation with no build data, so the filter
+    // completes on its untouched placeholder (`lit(true)` in these tests)
+    // instead of hanging.
     assert!(is_filter_complete(&df));
     assert!(is_literal_true(&df.current()?));
     let metrics = join.metrics().unwrap();

@@ -23,11 +23,13 @@
 //!
 //! Sampling limits are asymmetric by design. The planned build (left) side is
 //! capped by the configured byte threshold plus internal batch and row guards
-//! (never the per-row hash-entry estimate). Crossing the byte threshold
-//! discharges the dynamic filter to `true` and samples the planned probe
-//! (right) side, whose swap eligibility uses a tighter budget that also charges
-//! an internal per-row hash-table entry estimate (see [`MAX_ADAPTIVE_PROBE_BYTES`]
-//! and [`ADAPTIVE_PROBE_HASH_ENTRY_BYTES`]). These guards reject low-benefit
+//! (never the per-row hash-entry estimate). After retaining the batch that
+//! crosses the byte threshold, the winner *unblocks* the dynamic filter
+//! (releasing probe consumers waiting for the initial filter) and starts
+//! sampling the planned probe (right) side, whose
+//! swap eligibility uses a tighter budget that also charges an internal
+//! per-row hash-table entry estimate (see [`MAX_ADAPTIVE_PROBE_BYTES`] and
+//! [`ADAPTIVE_PROBE_HASH_ENTRY_BYTES`]). These guards reject low-benefit
 //! swaps, such as marginal near ties and large narrow-key probe sides whose
 //! memory savings are negligible.
 //!
@@ -35,7 +37,29 @@
 //! build side's retained bytes stay within the byte threshold, the coordinator
 //! keeps the planned build side immediately (`KeepLeft(LeftGuardReached)`) and
 //! never polls the probe side: a count guard is not evidence that the probe
-//! side is smaller, and left EOF was never observed.
+//! side is smaller, and left EOF was never observed. The dynamic filter stays
+//! attached and live on that path: neither unblocked nor discharged, it
+//! completes with the real build-side bounds once the planned build finishes.
+//!
+//! Dynamic-filter finalization is deferred to the terminal decision:
+//! - If the probe side crosses its budget (`RightCrossed`), the coordinator
+//!   keeps the planned build side, the accumulator stays live, and the real
+//!   dynamic filter (the normal build-side predicate) is published once the
+//!   left build completes, which may prune the remaining probe work.
+//! - If every right partition reaches EOF within the budget, one partition
+//!   discharges the filter to `lit(true)` (and `mark_complete()`s it)
+//!   *before* committing `SwapRight`: every partition detaches from the
+//!   accumulator on `SwapRight`, so settling all slots first is what
+//!   guarantees the filter completes (as `lit(true)`, since the right side
+//!   becomes the build) and `wait_complete()` subscribers are released.
+//!
+//! # Filter-lifecycle vocabulary
+//!
+//! - *unblock*: release `wait_unblocked()` waiters; the filter stays live.
+//! - *discharge*: settle all accumulator slots, publish `lit(true)`, and
+//!   complete the filter (the pre-`SwapRight` release).
+//! - *finalize*: the accumulator publishes the real (build-side) filter.
+//! - *`filter_released`*: discharge has started.
 //!
 //! Retention of sampled batches is independent of the sampling decision:
 //! whether a batch counts toward a decision only depends on the coordinator
@@ -54,7 +78,6 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -104,12 +127,21 @@ const ADAPTIVE_PROBE_HASH_ENTRY_BYTES: usize = 16;
 pub(super) enum Phase {
     /// Sampling the planned left (build) side up to the join-wide threshold.
     SampleLeft,
-    /// Planned left exceeded the threshold; one partition is discharging the
-    /// dynamic-filter accumulator before transitioning to `SampleRight`.
-    /// Peers park instead of polling or buffering additional left batches.
-    ReleasingFilter,
-    /// Planned left exceeded the threshold; sampling the planned right (probe) side.
+    /// The left byte-threshold winner is reserving or spilling its batch.
+    /// Peers park so probe sampling cannot take memory from the planned build.
+    RetainingLeft,
+    /// Planned left exceeded the threshold (the dynamic filter was unblocked,
+    /// not finalized); sampling the planned right (probe) side.
     SampleRight,
+    /// Every right partition hit EOF within its budget; one partition is
+    /// discharging the dynamic-filter accumulator (publishing `lit(true)` +
+    /// `mark_complete()`) before committing `SwapRight`. Peers park instead
+    /// of polling until the discharge completes and a terminal decision is
+    /// published.
+    ///
+    /// Declared after `SampleRight` to mirror its lifecycle position: the
+    /// phase can only be entered from `SampleRight`, never before it.
+    ReleasingFilter,
     /// Terminal build-side decision has been reached.
     Decided(Decision),
 }
@@ -159,8 +191,11 @@ pub(super) enum Claim {
     Adaptive(Ticket),
     /// Partition should execute the stock path using this generation's accumulator.
     Stock,
-    /// Partition should execute the stock path without attaching to the accumulator
-    /// because the generation has already released and finalized its dynamic filter.
+    /// Partition should execute the stock path without attaching to the
+    /// accumulator: either the generation has already discharged and
+    /// finalized its dynamic filter (the `SwapRight` release window or
+    /// later), or this is a duplicate `execute(p)` call whose slot is owned
+    /// by the original stream.
     StockDetached,
 }
 
@@ -252,10 +287,17 @@ impl Side {
 
 struct Inner {
     phase: Phase,
-    /// Monotonic flag set to `true` by the single partition that triggers the
-    /// transition from `SampleLeft` to `SampleRight` and owns calling
-    /// `SharedBuildAccumulator::cancel_all_partitions_and_wait()`. Never set
-    /// after `phase` reaches `Phase::Decided`.
+    /// Monotonic flag set to `true` by the single partition that observes the
+    /// final right EOF within `SampleRight` and owns calling
+    /// `SharedBuildAccumulator::cancel_all_partitions_and_wait()` before
+    /// committing `SwapRight`. Never set after `phase` reaches
+    /// `Phase::Decided`.
+    ///
+    /// Stays `false` while the probe side is sampled (the dynamic filter and
+    /// accumulator remain live so a terminal `KeepLeft` decision can still
+    /// publish the real filter once the planned build completes); probe
+    /// consumers that blocked before yielding were released via `unblock()`
+    /// when `SampleRight` began.
     filter_released: bool,
     /// Wall-clock timestamp recorded on the first `claim()` for this generation.
     first_claim_at: Option<Instant>,
@@ -465,42 +507,64 @@ impl AdaptiveBuildCoordinator {
         decision
     }
 
-    /// Returns whether dynamic-filter release (`SampleLeft` -> `ReleasingFilter`
-    /// -> `SampleRight`) has started or completed for this generation.
+    /// Returns whether dynamic-filter discharge has started or completed for
+    /// this generation (`SampleRight` -> `ReleasingFilter` -> `SwapRight`).
+    ///
+    /// While `false`, partitions stay attached to the accumulator so a
+    /// terminal `KeepLeft` decision publishes the real dynamic filter once
+    /// the planned build completes. Once `true`, the filter has been (or is
+    /// being) discharged to `lit(true)` and completed; partitions detach.
     pub(super) fn is_filter_released(&self) -> bool {
         self.inner.lock().filter_released
     }
 
     /// Synchronously claims an exclusive adaptive ticket for `partition`.
     /// Must be called before opening child streams.
+    ///
+    /// A duplicate `execute(p)` call — the partition's slot is already
+    /// claimed by the original stream, or the partition index is out of
+    /// range — must never own that partition's accumulator slot
+    /// (`BuildReportHandle`): only the original stream reports or
+    /// cancels the slot, so dropping a duplicate can never `cancel_pending()`
+    /// the original's slot and prematurely settle it. Duplicates therefore
+    /// take the detached stock path (`Claim::StockDetached`) even while the
+    /// filter is still live.
     pub(super) fn claim(self: &Arc<Self>, partition: usize) -> Claim {
         let mut inner = self.inner.lock();
         inner.first_claim_at.get_or_insert_with(Instant::now);
-        if matches!(
-            inner.phase,
-            Phase::SampleLeft | Phase::ReleasingFilter | Phase::SampleRight
-        ) {
+        // A duplicate claim (slot already claimed, or no such slot) never
+        // owns the accumulator slot for this partition.
+        let mut duplicate = false;
+        if !matches!(inner.phase, Phase::Decided(_)) {
             match inner.claimed.get_mut(partition) {
                 Some(slot) if !*slot => {
                     *slot = true;
                     return Claim::Adaptive(Ticket {
                         coordinator: Arc::clone(self),
-                        release_pending: AtomicBool::new(false),
                     });
                 }
                 _ => {
+                    duplicate = true;
                     self.transition_to_decided_locked(
                         &mut inner,
                         Decision::KeepLeft(Reason::Duplicate),
                     );
                 }
             }
+        } else if inner.claimed.get(partition).copied().unwrap_or(false) {
+            // The phase already reached a terminal decision, but this
+            // partition's slot was claimed by the original stream:
+            // this late `execute(p)` is a duplicate of it.
+            duplicate = true;
         }
 
-        if inner.filter_released {
+        if inner.filter_released || duplicate {
             Claim::StockDetached
-        } else {
+        } else if let Some(slot) = inner.claimed.get_mut(partition) {
+            *slot = true;
             Claim::Stock
+        } else {
+            Claim::StockDetached
         }
     }
 
@@ -520,48 +584,67 @@ impl AdaptiveBuildCoordinator {
         side: JoinSide,
         bytes: usize,
         rows: usize,
-    ) -> bool {
-        match side {
-            JoinSide::Left => {
+    ) -> Result<PendingAdmission> {
+        let admission = match (inner.phase, side) {
+            (Phase::SampleLeft, JoinSide::Left) => {
                 inner.l.add(bytes, rows);
-                if inner.phase != Phase::SampleLeft || inner.filter_released {
-                    return false;
-                }
+                debug_assert!(!inner.filter_released);
                 match self.left_overflow(&inner.l) {
                     Some(LeftOverflow::Bytes) => {
-                        inner.filter_released = true;
-                        inner.phase = Phase::ReleasingFilter;
-                        self.tx.send_replace(Phase::ReleasingFilter);
-                        true
+                        inner.phase = Phase::RetainingLeft;
+                        self.tx.send_replace(inner.phase);
+                        PendingAdmission::LeftCrossing(bytes)
                     }
                     Some(LeftOverflow::CountGuard) => {
                         // A count-only guard crossing is not evidence that the
                         // probe side is smaller: keep the planned build side
                         // and its live dynamic filter immediately, without
-                        // polling the probe side or releasing the filter.
+                        // polling the probe side, unblocking, or discharging
+                        // the filter — it stays attached and completes with the
+                        // real build-side bounds once the planned build finishes.
                         self.transition_to_decided_locked(
                             inner,
                             Decision::KeepLeft(Reason::LeftGuardReached),
                         );
-                        false
+                        PendingAdmission::Sampled(bytes)
                     }
-                    None => false,
+                    None => PendingAdmission::Sampled(bytes),
                 }
             }
-            JoinSide::Right => {
-                inner.r.add(bytes, rows);
-                if inner.phase == Phase::SampleRight && self.right_over(&inner.r) {
+            (Phase::SampleRight, JoinSide::Right) => {
+                let prospective = Side {
+                    bytes: inner.r.bytes.saturating_add(bytes),
+                    rows: inner.r.rows.saturating_add(rows),
+                    batches: inner.r.batches.saturating_add(1),
+                    done: inner.r.done,
+                };
+                if self.right_over(&prospective) {
+                    // Commit the fallback before attempting to store this batch.
                     self.transition_to_decided_locked(
                         inner,
                         Decision::KeepLeft(Reason::RightCrossed),
                     );
+                    PendingAdmission::Uncounted
+                } else {
+                    inner.r = prospective;
+                    PendingAdmission::Sampled(bytes)
                 }
-                false
             }
-            JoinSide::None => false,
-        }
+            (Phase::Decided(Decision::SwapRight), JoinSide::Right) => {
+                // SwapRight requires right EOF from every partition, including
+                // the ticket that still holds this in-flight right poll.
+                return Err(internal_datafusion_err!(
+                    "late right batch observed after SwapRight decision"
+                ));
+            }
+            _ => PendingAdmission::Uncounted,
+        };
+        Ok(admission)
     }
 
+    /// Settles every accumulator slot, publishes the permissive `lit(true)`,
+    /// and completes the still-live dynamic filter: all `P` slots canceled,
+    /// finalization and `mark_complete()` included.
     fn discharge_accumulator(&self) {
         #[cfg(test)]
         {
@@ -575,27 +658,52 @@ impl AdaptiveBuildCoordinator {
         }
     }
 
-    /// Discharges the dynamic-filter accumulator (all `P` slots canceled,
-    /// finalization and `mark_complete()` included) without publishing
-    /// `SampleRight`.
-    ///
-    /// Used by the partition that claimed the filter release when its own
-    /// retention fails or it is cancelled mid-release: the claimant still
-    /// owns the discharge — siblings waiting on filter completion must
-    /// never hang — but the coordinator stays in `ReleasingFilter` so the
-    /// failing stream's terminal cleanup (`abandon`) publishes a terminal
-    /// `KeepLeft` decision that peers apply without ever polling the
-    /// probe side on this path.
-    fn discharge_filter_without_publishing_sample_right(&self) {
-        self.discharge_accumulator();
+    /// Only a successfully retained left crossing can start probe sampling.
+    /// If another ticket abandoned sampling during retention, preserve that
+    /// decision and let the planned build complete the still-blocked filter.
+    fn finish_admission(&self, admission: PendingAdmission) -> Option<usize> {
+        match admission {
+            PendingAdmission::LeftCrossing(bytes) => {
+                let mut inner = self.inner.lock();
+                if inner.phase == Phase::RetainingLeft {
+                    inner.phase = Phase::SampleRight;
+                    self.tx.send_replace(inner.phase);
+                    drop(inner);
+                    if let Some(acc) = self.accumulator.upgrade() {
+                        acc.unblock_filter();
+                    }
+                }
+                Some(bytes)
+            }
+            PendingAdmission::Sampled(bytes) => Some(bytes),
+            PendingAdmission::Uncounted => None,
+        }
     }
 
-    fn release_filter_and_enter_sample_right(&self) {
+    /// Deferred-finalization discharge on the final right EOF: settle every
+    /// accumulator slot, publish the permissive `lit(true)`, and complete the
+    /// still-live dynamic filter *before* committing `SwapRight`.
+    ///
+    /// Liveness, not strictness, is why this ordering is required: every
+    /// partition detaches from the accumulator on `SwapRight`, so unless all
+    /// slots are settled first nobody would ever settle the remaining ones,
+    /// the filter could never complete, and `wait_complete()` subscribers
+    /// would hang. (`lit(true)` is the only publishable predicate because the
+    /// planned right side becomes the build, so no predicate can be derived
+    /// from it.)
+    ///
+    /// The caller must have already set `filter_released = true` and published
+    /// `ReleasingFilter` under the lock (parking peers) before calling this;
+    /// this method must run with the coordinator lock released because
+    /// `cancel_all_partitions_and_wait()` blocks until finalization completes.
+    /// After the discharge, re-lock and commit `SwapRight` only if no terminal
+    /// decision (`Abandoned`/`Duplicate`/…) was reached concurrently during
+    /// the release window.
+    fn discharge_filter_then_decide_swap_right(&self) {
         self.discharge_accumulator();
         let mut inner = self.inner.lock();
         if inner.phase == Phase::ReleasingFilter {
-            inner.phase = Phase::SampleRight;
-            self.tx.send_replace(Phase::SampleRight);
+            self.transition_to_decided_locked(&mut inner, Decision::SwapRight);
         }
     }
 
@@ -635,32 +743,27 @@ impl AdaptiveBuildCoordinator {
     /// one allocation inflate decision bytes without committing addresses,
     /// so a batch that does not fit fails with the original reservation
     /// error. Only a crossing batch (the left byte-threshold winner or a
-    /// right probe-budget crosser, whose decision is already published) or a
-    /// late post-phase-change batch (excluded from decision totals) may
-    /// spill; its write runs on the blocking pool through
-    /// [`Ticket::poll_admission`] so it never blocks the async worker
-    /// polling the join.
+    /// right probe-budget crosser, whose decision or phase transition is
+    /// already published under the lock) or a late post-phase-change batch
+    /// (excluded from decision totals) may spill; its write runs on the
+    /// blocking pool through [`Ticket::poll_admission`] so it never blocks
+    /// the async worker polling the join.
     ///
     /// When the planned left side first exceeds the byte threshold in
-    /// `SampleLeft`, the winning partition transitions the coordinator to
-    /// `ReleasingFilter` under the lock (parking peers so they stop polling
-    /// and buffering `Left`), discharges all `P` accumulator slots and waits
-    /// for actual filter completion (`lit(true)`), and only then publishes
-    /// `SampleRight` to peers (unless a terminal decision was reached
-    /// concurrently during the release window). The winner guarantees the
-    /// discharge even when its own retention fails or it is cancelled
-    /// mid-release: siblings waiting on filter completion can never hang.
+    /// `SampleLeft`, peers park in `RetainingLeft` until the winner secures
+    /// its batch. Publishing `SampleRight` any earlier lets a probe batch
+    /// reserve first and starve the planned build on `KeepLeft`. An error or
+    /// drop abandons sampling through normal stream cleanup instead; neither
+    /// crossing nor abandonment discharges the filter.
     pub(super) fn admit_batch(
         &self,
         side: JoinSide,
         buf: &mut SideBuf,
         batch: RecordBatch,
     ) -> Result<Admission> {
-        let expected_phase = match side {
-            JoinSide::Left => Phase::SampleLeft,
-            JoinSide::Right => Phase::SampleRight,
-            JoinSide::None => return Ok(Admission::Done(None)),
-        };
+        if side == JoinSide::None {
+            return Ok(Admission::Done(None));
+        }
         let rows = batch.num_rows();
         // Prospective incremental unique backing bytes, evaluated without
         // mutating the side's counter so a failed or spilled batch never
@@ -670,98 +773,19 @@ impl AdaptiveBuildCoordinator {
 
         // Decide under the coordinator lock, before any reservation attempt,
         // so a failing reservation can never preempt the sampling decision.
-        let (count_sampled, should_release_filter) = {
-            let mut inner = self.inner.lock();
-            if inner.phase != expected_phase {
-                if side == JoinSide::Right
-                    && matches!(inner.phase, Phase::Decided(Decision::SwapRight))
-                {
-                    // SwapRight requires right EOF from every partition, and the
-                    // ticket holding this in-flight right poll cannot have
-                    // reported its own EOF yet, so this is unreachable under the
-                    // current stream protocol. Fail loudly instead of silently
-                    // parking build input off the books.
-                    return Err(internal_datafusion_err!(
-                        "late right batch observed after SwapRight decision"
-                    ));
-                }
-                (false, false)
-            } else {
-                match side {
-                    JoinSide::Left => {
-                        let should_release_filter =
-                            self.record_batch_locked(&mut inner, side, bytes, rows);
-                        (true, should_release_filter)
-                    }
-                    JoinSide::Right => {
-                        let prospective = Side {
-                            bytes: inner.r.bytes.saturating_add(bytes),
-                            rows: inner.r.rows.saturating_add(rows),
-                            batches: inner.r.batches.saturating_add(1),
-                            done: inner.r.done,
-                        };
-                        if self.right_over(&prospective) {
-                            // Publish the fallback decision first: a failed
-                            // reservation while storing this crossing batch must
-                            // never prevent the `KeepLeft` fallback.
-                            self.transition_to_decided_locked(
-                                &mut inner,
-                                Decision::KeepLeft(Reason::RightCrossed),
-                            );
-                            (false, false)
-                        } else {
-                            inner.r.add(bytes, rows);
-                            (true, false)
-                        }
-                    }
-                    JoinSide::None => unreachable!("handled above"),
-                }
+        let admission =
+            self.record_batch_locked(&mut self.inner.lock(), side, bytes, rows)?;
+        let mode = match admission {
+            PendingAdmission::Sampled(_) => RetainMode::ReservedOnly,
+            PendingAdmission::LeftCrossing(_) | PendingAdmission::Uncounted => {
+                RetainMode::ReservedOrSpilled
             }
         };
-
-        // Only a crossing batch (this admission already published its
-        // decision under the lock) or a late post-phase-change batch (excluded
-        // from decision totals) may spill; ordinary in-phase sampled-prefix
-        // admission is strictly reserved so repeated slices of one allocation
-        // can never inflate decision bytes without committing addresses.
-        let mode = if should_release_filter || !count_sampled {
-            RetainMode::ReservedOrSpilled
-        } else {
-            RetainMode::ReservedOnly
-        };
-
-        let retention = buf.begin_retain(
-            batch,
-            bytes,
-            mode,
-            PendingAdmission {
-                bytes,
-                count_sampled,
-                owns_filter_release: should_release_filter,
-            },
-        );
-        match retention {
-            Ok(RetainOutcome::Retained) => {
-                if should_release_filter {
-                    self.release_filter_and_enter_sample_right();
-                }
-                Ok(Admission::Done(count_sampled.then_some(bytes)))
+        match buf.begin_retain(batch, bytes, mode, admission)? {
+            RetainOutcome::Retained => {
+                Ok(Admission::Done(self.finish_admission(admission)))
             }
-            Ok(RetainOutcome::Spilling) => Ok(Admission::Spilling {
-                owns_filter_release: should_release_filter,
-            }),
-            Err(err) => {
-                // This admission already claimed the dynamic-filter release
-                // under the lock: the claimant owns the discharge even when
-                // its own retention fails, but `SampleRight` is never
-                // published on this failure path — the failing stream's
-                // terminal cleanup abandons the coordinator into a terminal
-                // decision right after, so peers never poll the probe side.
-                if should_release_filter {
-                    self.discharge_filter_without_publishing_sample_right();
-                }
-                Err(err)
-            }
+            RetainOutcome::Spilling => Ok(Admission::Spilling {}),
         }
     }
 
@@ -769,9 +793,7 @@ impl AdaptiveBuildCoordinator {
     /// outside the coordinator lock. On success the spill file handle is
     /// retained in exact per-partition arrival order and `Some(bytes)` counts
     /// the batch toward its side's sampled-byte metrics; on failure the error
-    /// is propagated for the caller to fail the stream (any filter release
-    /// claimed by the admission is discharged without publishing
-    /// `SampleRight`).
+    /// is propagated for the caller to fail the stream.
     pub(super) fn poll_admission(
         &self,
         buf: &mut SideBuf,
@@ -780,61 +802,69 @@ impl AdaptiveBuildCoordinator {
         let Some(admission) = buf.pending_admission() else {
             return Poll::Ready(Ok(None));
         };
-        match buf.poll_pending_spill(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-                if admission.owns_filter_release {
-                    self.release_filter_and_enter_sample_right();
-                }
-                Poll::Ready(Ok(admission.count_sampled.then_some(admission.bytes)))
-            }
-            Poll::Ready(Err(err)) => {
-                if admission.owns_filter_release {
-                    self.discharge_filter_without_publishing_sample_right();
-                }
-                Poll::Ready(Err(err))
-            }
-        }
+        ready!(buf.poll_pending_spill(cx))?;
+        Poll::Ready(Ok(self.finish_admission(admission)))
     }
 
     /// Records a sampled batch directly (used by coordinator unit tests).
     #[cfg(test)]
     pub(super) fn on_batch(&self, side: JoinSide, bytes: usize, rows: usize) {
-        let should_release_filter = {
-            let mut inner = self.inner.lock();
-            self.record_batch_locked(&mut inner, side, bytes, rows)
-        };
-
-        if should_release_filter {
-            self.release_filter_and_enter_sample_right();
-        }
+        let admission = self
+            .record_batch_locked(&mut self.inner.lock(), side, bytes, rows)
+            .unwrap();
+        self.finish_admission(admission);
     }
 
     /// Records EOF for one partition on `side`.
     ///
-    /// When the final partition hits `Right` EOF in `SampleRight`, the dynamic
-    /// filter has already been discharged upon entering `SampleRight`, so this
-    /// publishes `Decided(SwapRight)` directly.
+    /// When the final partition hits `Right` EOF in `SampleRight`, the
+    /// dynamic filter is still live (deferred finalization), so this partition
+    /// parks peers in `ReleasingFilter`, discharges and completes the filter
+    /// (`lit(true)`) outside the lock, and only then commits `SwapRight` —
+    /// unless a terminal decision (`Abandoned`/`Duplicate`/…) was reached
+    /// concurrently during the release window. The discharge must complete
+    /// before the commit because every partition detaches from the
+    /// accumulator on `SwapRight`; settling all slots first is what guarantees
+    /// the filter completes and `wait_complete()` subscribers wake.
     pub(super) fn on_eof(&self, side: JoinSide) {
         let mut inner = self.inner.lock();
         match side {
             JoinSide::Left => {
                 inner.l.done += 1;
-                if inner.phase == Phase::SampleLeft
-                    && !inner.filter_released
-                    && inner.l.done == self.p
-                {
-                    self.transition_to_decided_locked(
-                        &mut inner,
-                        Decision::KeepLeft(Reason::LeftSmall),
-                    );
+                if inner.phase == Phase::SampleLeft {
+                    // `filter_released` is only set in the `SampleRight` ->
+                    // `ReleasingFilter` transition, and the phase never
+                    // returns to `SampleLeft`, so it is always false here.
+                    debug_assert!(!inner.filter_released);
+                    if inner.l.done == self.p {
+                        self.transition_to_decided_locked(
+                            &mut inner,
+                            Decision::KeepLeft(Reason::LeftSmall),
+                        );
+                    }
                 }
             }
             JoinSide::Right => {
                 inner.r.done += 1;
                 if inner.phase == Phase::SampleRight && inner.r.done == self.p {
-                    debug_assert!(inner.filter_released);
-                    self.transition_to_decided_locked(&mut inner, Decision::SwapRight);
+                    debug_assert!(
+                        !inner.filter_released,
+                        "filter_released must stay false while SampleRight is live"
+                    );
+                    // The dynamic filter is still live: the final-EOF
+                    // partition owns its discharge. Park peers in
+                    // `ReleasingFilter` while the accumulator finalizes —
+                    // every partition detaches from the accumulator on
+                    // `SwapRight`, so settling all slots first is what
+                    // guarantees the filter completes (as `lit(true)`) and
+                    // `wait_complete()` subscribers wake — then run the
+                    // discharge with the lock released (it blocks until
+                    // finalization completes).
+                    inner.filter_released = true;
+                    inner.phase = Phase::ReleasingFilter;
+                    self.tx.send_replace(Phase::ReleasingFilter);
+                    drop(inner);
+                    self.discharge_filter_then_decide_swap_right();
                 }
             }
             JoinSide::None => {}
@@ -860,11 +890,7 @@ pub(super) enum Admission {
     /// completion with [`Ticket::poll_admission`] before admitting any
     /// further batch (per-partition retained batches must keep exact arrival
     /// order).
-    Spilling {
-        /// Whether this admission claimed the dynamic-filter release and
-        /// owns discharging it once the write resolves.
-        owns_filter_release: bool,
-    },
+    Spilling {},
 }
 
 /// Exclusive per-partition RAII ticket into an [`AdaptiveBuildCoordinator`].
@@ -873,12 +899,6 @@ pub(super) enum Admission {
 /// so sibling partitions never strand.
 pub(super) struct Ticket {
     coordinator: Arc<AdaptiveBuildCoordinator>,
-    /// Set while an admission started by this ticket claimed the
-    /// dynamic-filter release and its single-batch spill write is still in
-    /// flight. The claimant owns the accumulator discharge even when the
-    /// stream is cancelled mid-release, so siblings waiting on filter
-    /// completion can never hang.
-    release_pending: AtomicBool,
 }
 
 impl Ticket {
@@ -900,17 +920,7 @@ impl Ticket {
         buf: &mut SideBuf,
         batch: RecordBatch,
     ) -> Result<Admission> {
-        let admission = self.coordinator.admit_batch(side, buf, batch)?;
-        if let Admission::Spilling {
-            owns_filter_release: true,
-        } = admission
-        {
-            // The discharge for this claimed release is deferred until the
-            // spill write resolves; remember the obligation so cancelling
-            // the stream mid-write still discharges the accumulator.
-            self.release_pending.store(true, Ordering::Release);
-        }
-        Ok(admission)
+        self.coordinator.admit_batch(side, buf, batch)
     }
 
     /// Drives an in-flight single-batch spill write for `buf` to completion
@@ -920,13 +930,7 @@ impl Ticket {
         buf: &mut SideBuf,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<usize>>> {
-        let result = self.coordinator.poll_admission(buf, cx);
-        if result.is_ready() {
-            // The admission finished (successfully or with an error): any
-            // filter release it claimed was discharged while resolving it.
-            self.release_pending.store(false, Ordering::Release);
-        }
-        result
+        self.coordinator.poll_admission(buf, cx)
     }
 
     #[cfg(test)]
@@ -950,15 +954,8 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        if self.release_pending.swap(false, Ordering::AcqRel) {
-            // Cancelled mid-release (for example the stream was dropped while
-            // its admission spill write was still in flight): the claimant
-            // still owns the accumulator discharge so filter waiters never
-            // hang, without publishing `SampleRight` — the abandon below
-            // publishes a terminal decision peers apply immediately.
-            self.coordinator
-                .discharge_filter_without_publishing_sample_right();
-        }
+        // Also wakes peers parked in RetainingLeft if the winner's spill
+        // was canceled. Surviving builds still own their filter reports.
         self.coordinator.abandon(Reason::Abandoned);
     }
 }
@@ -1017,19 +1014,15 @@ pub(super) enum RetainMode {
     ReservedOrSpilled,
 }
 
-/// Admission metadata for a trailing batch whose single-batch spill write is
-/// in flight on the blocking pool.
+/// What to publish once a sampled batch is retained (including after a spill).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PendingAdmission {
-    /// Incremental unique backing bytes of the spilled batch (excluded from
-    /// the reservation; still reported as its sampled-bytes value when the
-    /// batch counted toward the sampling decision).
-    pub(super) bytes: usize,
-    /// Whether the batch counts toward its side's sampled-byte metrics.
-    pub(super) count_sampled: bool,
-    /// Whether this admission claimed the dynamic-filter release and owns
-    /// discharging it once the write resolves.
-    pub(super) owns_filter_release: bool,
+pub(super) enum PendingAdmission {
+    /// Count incremental sampled bytes; these batches must be reserved.
+    Sampled(usize),
+    /// Count sampled bytes and enter `SampleRight` unless already decided.
+    LeftCrossing(usize),
+    /// A crossing probe batch or a late batch: replay only.
+    Uncounted,
 }
 
 /// In-flight single-batch spill write for a trailing retained batch.
@@ -1287,11 +1280,7 @@ impl SideBuf {
         bytes: usize,
         mode: RetainMode,
     ) -> Result<usize> {
-        let admission = PendingAdmission {
-            bytes,
-            count_sampled: false,
-            owns_filter_release: false,
-        };
+        let admission = PendingAdmission::Uncounted;
         if self.begin_retain(batch, bytes, mode, admission)? == RetainOutcome::Spilling {
             let buf = self;
             futures::future::poll_fn(|cx| buf.poll_pending_spill(cx)).await?;
@@ -1611,6 +1600,7 @@ impl Stream for ReplayStream {
 
 /// Bounded synchronization gate for concurrency tests.
 #[cfg(test)]
+#[derive(Debug)]
 pub(super) struct TestGate {
     open: Mutex<bool>,
     cvar: parking_lot::Condvar,
@@ -1730,11 +1720,15 @@ mod tests {
         assert!(!coord.is_filter_released());
         assert!(!acc.is_filter_complete_for_test());
 
+        // Crossing the left cap unblocks the dynamic filter (deferred
+        // finalization) without discharging or completing it: a later
+        // KeepLeft decision still publishes the real filter.
         t1.on_batch(JoinSide::Left, 70, 2);
         assert_eq!(coord.phase(), Phase::SampleRight);
-        assert!(coord.is_filter_released());
-        assert!(acc.is_filter_complete_for_test());
-        assert_eq!(completed_partitions_for_test(&acc), 2);
+        assert!(!coord.is_filter_released());
+        assert!(acc.is_filter_unblocked_or_complete_for_test());
+        assert!(!acc.is_filter_complete_for_test());
+        assert_eq!(completed_partitions_for_test(&acc), 0);
 
         t0.on_batch(JoinSide::Right, 60, 2);
         assert_eq!(coord.phase(), Phase::SampleRight);
@@ -1743,6 +1737,11 @@ mod tests {
             coord.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
         );
+        // RightCrossed keeps the filter live: the real filter is published
+        // once the planned build completes (by the accumulator, not here).
+        assert!(!coord.is_filter_released());
+        assert!(!acc.is_filter_complete_for_test());
+        assert_eq!(completed_partitions_for_test(&acc), 0);
         assert_eq!(
             metric_sum(&metrics, "adaptive_decision_reason_right_crossed"),
             1
@@ -1755,7 +1754,8 @@ mod tests {
         let a1 = ticket(&coord2, 1);
         a0.on_batch(JoinSide::Left, 150, 3);
         assert_eq!(coord2.phase(), Phase::SampleRight);
-        assert!(acc2.is_filter_complete_for_test());
+        assert!(acc2.is_filter_unblocked_or_complete_for_test());
+        assert!(!acc2.is_filter_complete_for_test());
         a0.on_eof(JoinSide::Left);
         a1.on_eof(JoinSide::Left);
         assert_eq!(coord2.phase(), Phase::SampleRight);
@@ -1768,8 +1768,14 @@ mod tests {
         a0.on_eof(JoinSide::Right);
         assert_eq!(coord2.phase(), Phase::SampleRight);
         a1.on_batch(JoinSide::Right, 48, 1);
+        assert!(!coord2.is_filter_released());
         a1.on_eof(JoinSide::Right);
+        // The final right EOF discharges all accumulator slots and completes
+        // the filter with `lit(true)` *before* committing `SwapRight`.
         assert_eq!(coord2.phase(), Phase::Decided(Decision::SwapRight));
+        assert!(coord2.is_filter_released());
+        assert!(acc2.is_filter_complete_for_test());
+        assert_eq!(completed_partitions_for_test(&acc2), 2);
         assert_eq!(
             metric_sum(&metrics2, "adaptive_decision_reason_swap_right"),
             1
@@ -1854,15 +1860,22 @@ mod tests {
         // Byte overflow takes precedence when the byte threshold and a count
         // guard trip on the same left batch: a genuinely large build side still
         // samples the probe side and may swap.
-        let (_acc4, coord4, _metrics4) = make_coordinator(1, 100, 2);
+        let (acc4, coord4, _metrics4) = make_coordinator(1, 100, 2);
         let b0 = ticket(&coord4, 0);
         // 200 sampled bytes > 100-byte threshold AND 5_000 rows > 128-row cap.
         b0.on_batch(JoinSide::Left, 200, 5_000);
         assert_eq!(coord4.phase(), Phase::SampleRight);
-        assert!(coord4.is_filter_released());
+        // Deferred finalization: the byte crossing unblocks (does not
+        // discharge) the still-live dynamic filter.
+        assert!(!coord4.is_filter_released());
+        assert!(acc4.is_filter_unblocked_or_complete_for_test());
+        assert!(!acc4.is_filter_complete_for_test());
         b0.on_batch(JoinSide::Right, 0, 1);
         b0.on_eof(JoinSide::Right);
+        // The final right EOF discharges the filter before committing SwapRight.
         assert_eq!(coord4.phase(), Phase::Decided(Decision::SwapRight));
+        assert!(coord4.is_filter_released());
+        assert!(acc4.is_filter_complete_for_test());
     }
 
     #[test]
@@ -1889,7 +1902,8 @@ mod tests {
         let a0 = ticket(&coord2, 0);
         a0.on_batch(JoinSide::Left, 200, 1);
         assert_eq!(coord2.phase(), Phase::SampleRight);
-        assert!(coord2.is_filter_released());
+        // Deferred finalization: the filter is unblocked, not discharged.
+        assert!(!coord2.is_filter_released());
         a0.abandon(Reason::RightError);
         a0.abandon(Reason::Abandoned);
         assert_eq!(
@@ -1908,9 +1922,14 @@ mod tests {
 
     #[test]
     fn coordinator_claims_duplicate_oob_drop_and_post_release() {
+        // A duplicate claim while the original ticket is still alive (here:
+        // during `SampleLeft`) decides the generation `KeepLeft(Duplicate)`
+        // and returns `StockDetached`: only the original adaptive stream owns
+        // the partition's accumulator slot, so dropping the duplicate can
+        // never cancel the original's slot.
         let (_acc, coord, metrics) = make_coordinator(2, 100, 10);
         let _t0 = ticket(&coord, 0);
-        assert!(matches!(coord.claim(0), Claim::Stock));
+        assert!(matches!(coord.claim(0), Claim::StockDetached));
         assert_eq!(
             coord.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::Duplicate))
@@ -1920,13 +1939,18 @@ mod tests {
             1
         );
 
+        // An out-of-range partition has no accumulator slot to own, so its
+        // claim is detached as well.
         let (_acc_oob, coord_oob, _) = make_coordinator(2, 100, 10);
-        assert!(matches!(coord_oob.claim(2), Claim::Stock));
+        assert!(matches!(coord_oob.claim(2), Claim::StockDetached));
         assert_eq!(
             coord_oob.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::Duplicate))
         );
 
+        // A FIRST-TIME late claim for a slot that was never claimed still
+        // attaches: the generation needs that partition's report (or cancel)
+        // to settle its slot and finalize.
         let (_acc_drop, coord_drop, metrics_drop) = make_coordinator(2, 100, 10);
         {
             let _t0 = ticket(&coord_drop, 0);
@@ -1939,10 +1963,10 @@ mod tests {
             metric_sum(&metrics_drop, "adaptive_decision_reason_abandoned"),
             1
         );
-        // Late claim after pre-release abandon still attaches to the accumulator.
         assert!(matches!(coord_drop.claim(1), Claim::Stock));
 
-        // Late claim after SwapRight receives StockDetached.
+        // Late claim after SwapRight receives StockDetached: the final-EOF
+        // discharge settled every accumulator slot and completed the filter.
         let (_acc_swap, coord_swap, _) = make_coordinator(1, 100, 10);
         let t0 = ticket(&coord_swap, 0);
         t0.on_batch(JoinSide::Left, 200, 1);
@@ -1950,7 +1974,11 @@ mod tests {
         assert_eq!(coord_swap.phase(), Phase::Decided(Decision::SwapRight));
         assert!(matches!(coord_swap.claim(0), Claim::StockDetached));
 
-        // Late claim after RightCrossed (KeepLeft post-filter-release) receives StockDetached.
+        // Late claims after RightCrossed whose slots are still claimed by
+        // live tickets are duplicates: detached even though the filter is
+        // still live (the generation finalizes the real dynamic filter once
+        // the planned build completes). A first-time claim for an unclaimed
+        // slot would still receive `Stock`.
         let (_acc_rc, coord_rc, _) = make_coordinator(2, 100, 10);
         let r0 = ticket(&coord_rc, 0);
         let _r1 = ticket(&coord_rc, 1);
@@ -1964,19 +1992,25 @@ mod tests {
         assert!(matches!(coord_rc.claim(0), Claim::StockDetached));
         assert!(matches!(coord_rc.claim(1), Claim::StockDetached));
 
-        // Duplicate claim during SampleRight (after filter release) receives StockDetached.
+        // Duplicate claim during SampleRight (filter still live) also
+        // receives StockDetached — only the original adaptive stream owns
+        // slot 0 — while partition 1's FIRST-TIME claim still attaches so the
+        // generation can finalize the real dynamic filter after
+        // KeepLeft(Duplicate).
         let (_acc_dup_rel, coord_dup_rel, _) = make_coordinator(2, 100, 10);
         let d0 = ticket(&coord_dup_rel, 0);
         d0.on_batch(JoinSide::Left, 200, 1);
         assert_eq!(coord_dup_rel.phase(), Phase::SampleRight);
+        assert!(!coord_dup_rel.is_filter_released());
         assert!(matches!(coord_dup_rel.claim(0), Claim::StockDetached));
         assert_eq!(
             coord_dup_rel.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::Duplicate))
         );
-        assert!(matches!(coord_dup_rel.claim(1), Claim::StockDetached));
+        assert!(matches!(coord_dup_rel.claim(1), Claim::Stock));
 
-        // Late claim after post-release abandon receives StockDetached.
+        // Late claim after an abandon during SampleRight (filter never
+        // discharged) receives Stock as well.
         let (_acc_ab_rel, coord_ab_rel, _) = make_coordinator(2, 100, 10);
         let a0 = ticket(&coord_ab_rel, 0);
         a0.on_batch(JoinSide::Left, 200, 1);
@@ -1985,7 +2019,7 @@ mod tests {
             coord_ab_rel.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::Abandoned))
         );
-        assert!(matches!(coord_ab_rel.claim(1), Claim::StockDetached));
+        assert!(matches!(coord_ab_rel.claim(1), Claim::Stock));
     }
 
     fn spawn_bounded<F>(
@@ -2021,17 +2055,33 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_sample_right_releaser_discharges_all_slots_before_publish() {
+    fn coordinator_final_right_eof_discharges_all_slots_before_committing_swap_right() {
         let (acc, coord, _) = make_coordinator(3, 100, 10);
         let t0 = ticket(&coord, 0);
         let t1 = ticket(&coord, 1);
+        let t2 = ticket(&coord, 2);
+
+        // Left overflow unblocks (does not finalize) the dynamic filter.
+        t0.on_batch(JoinSide::Left, 200, 1);
+        assert_eq!(coord.phase(), Phase::SampleRight);
+        assert!(!coord.is_filter_released());
+        assert!(acc.is_filter_unblocked_or_complete_for_test());
+        assert!(!acc.is_filter_complete_for_test());
+        assert_eq!(completed_partitions_for_test(&acc), 0);
+
+        // Two of three right EOFs keep the coordinator in SampleRight.
+        t0.on_eof(JoinSide::Right);
+        t1.on_eof(JoinSide::Right);
+        assert_eq!(coord.phase(), Phase::SampleRight);
 
         let (entered, release_guard) = install_filter_release_pause(&coord, GATE_TIMEOUT);
 
-        let (t0_tx, t0_rx) = std::sync::mpsc::channel();
+        let (t2_tx, t2_rx) = std::sync::mpsc::channel();
         let (releaser, releaser_done) = spawn_bounded(move || {
-            t0.on_batch(JoinSide::Left, 200, 1);
-            t0_tx.send(t0).unwrap();
+            // Final right EOF: this partition owns discharging the filter
+            // before committing SwapRight.
+            t2.on_eof(JoinSide::Right);
+            t2_tx.send(t2).unwrap();
         });
 
         // Releaser has entered ReleasingFilter under lock, paused before discharge.
@@ -2039,51 +2089,49 @@ mod tests {
             entered.wait_timeout(GATE_TIMEOUT),
             "releaser did not reach pre-release hook within timeout"
         );
-        // Peers observe ReleasingFilter (not SampleRight) until all slots are discharged.
+        // Peers observe ReleasingFilter (not SwapRight) until all slots are
+        // discharged and the filter completed.
         assert_eq!(t1.phase(), Phase::ReleasingFilter);
         assert!(t1.is_filter_released());
         assert_eq!(completed_partitions_for_test(&acc), 0);
         assert!(!acc.is_filter_complete_for_test());
 
-        // An unclaimed valid partition arriving during ReleasingFilter receives an
-        // Adaptive ticket (which starts detached in exec.rs because filter_released is true).
-        let t2 = ticket(&coord, 2);
-        assert!(t2.is_filter_released());
-        assert_eq!(t2.phase(), Phase::ReleasingFilter);
-
-        // Concurrent peer batches and Left EOFs during release must neither
-        // trigger a second discharge nor decide LeftSmall.
+        // Concurrent peer left batches and Left EOFs during the discharge must
+        // neither trigger a second discharge nor decide LeftSmall.
         t1.on_batch(JoinSide::Left, 200, 1);
         t1.on_eof(JoinSide::Left);
-        t2.on_eof(JoinSide::Left);
         assert_eq!(t1.phase(), Phase::ReleasingFilter);
         assert_eq!(completed_partitions_for_test(&acc), 0);
 
         drop(release_guard);
         join_bounded(releaser, &releaser_done, "filter releaser");
-        let t0 = t0_rx.recv().unwrap();
+        let _t2 = t2_rx.recv().unwrap();
 
-        assert_eq!(t1.phase(), Phase::SampleRight);
+        assert_eq!(t1.phase(), Phase::Decided(Decision::SwapRight));
+        assert!(coord.is_filter_released());
         assert_eq!(completed_partitions_for_test(&acc), 3);
         assert!(acc.is_filter_complete_for_test());
 
-        // SwapRight publishes directly without a second discharge.
-        t0.on_eof(JoinSide::Right);
-        t1.on_eof(JoinSide::Right);
-        t2.on_eof(JoinSide::Right);
-        assert_eq!(t1.phase(), Phase::Decided(Decision::SwapRight));
+        // Late claims after SwapRight are detached from the discharged accumulator.
+        assert!(matches!(coord.claim(0), Claim::StockDetached));
     }
 
     #[test]
-    fn coordinator_early_abandon_during_filter_release_not_overwritten_by_sample_right() {
+    fn coordinator_abandon_during_filter_release_not_overwritten_by_swap_right() {
         let (acc, coord, metrics) = make_coordinator(2, 100, 10);
         let t0 = ticket(&coord, 0);
         let t1 = ticket(&coord, 1);
 
+        // Left overflow enters SampleRight; t1 hits right EOF first so t0's
+        // right EOF is the final one that owns the discharge.
+        t0.on_batch(JoinSide::Left, 200, 1);
+        assert_eq!(coord.phase(), Phase::SampleRight);
+        t1.on_eof(JoinSide::Right);
+
         let (entered, release_guard) = install_filter_release_pause(&coord, GATE_TIMEOUT);
 
         let (releaser, releaser_done) = spawn_bounded(move || {
-            t0.on_batch(JoinSide::Left, 200, 1);
+            t0.on_eof(JoinSide::Right);
         });
 
         assert!(
@@ -2093,7 +2141,7 @@ mod tests {
         assert_eq!(t1.phase(), Phase::ReleasingFilter);
         assert!(t1.is_filter_released());
 
-        // Peer abandons while releaser is paused before cancel_all_partitions_and_wait.
+        // Peer abandons while the releaser is paused before cancel_all_partitions_and_wait.
         assert_eq!(
             t1.abandon(Reason::Abandoned),
             Decision::KeepLeft(Reason::Abandoned)
@@ -2102,12 +2150,13 @@ mod tests {
             coord.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::Abandoned))
         );
+        // filter_released is already true, so late/duplicate claims detach.
         assert!(matches!(coord.claim(0), Claim::StockDetached));
 
         drop(release_guard);
         join_bounded(releaser, &releaser_done, "filter releaser");
 
-        // Releaser must NOT overwrite Decided(KeepLeft(Abandoned)) with SampleRight.
+        // Releaser must NOT overwrite Decided(KeepLeft(Abandoned)) with SwapRight.
         assert_eq!(
             coord.phase(),
             Phase::Decided(Decision::KeepLeft(Reason::Abandoned))
@@ -2119,13 +2168,18 @@ mod tests {
             1
         );
 
-        // Duplicate claim during ReleasingFilter transitions to Duplicate and returns StockDetached.
+        // Duplicate claim during the ReleasingFilter pause transitions to
+        // Duplicate and returns StockDetached; the pending SwapRight commit
+        // must not overwrite it either.
         let (acc_dup, coord_dup, metrics_dup) = make_coordinator(2, 100, 10);
         let d0 = ticket(&coord_dup, 0);
+        let d1 = ticket(&coord_dup, 1);
+        d0.on_batch(JoinSide::Left, 200, 1);
+        d1.on_eof(JoinSide::Right);
         let (entered_dup, release_dup) =
             install_filter_release_pause(&coord_dup, GATE_TIMEOUT);
         let (releaser_dup, releaser_dup_done) = spawn_bounded(move || {
-            d0.on_batch(JoinSide::Left, 200, 1);
+            d0.on_eof(JoinSide::Right);
         });
         assert!(
             entered_dup.wait_timeout(GATE_TIMEOUT),
@@ -2151,10 +2205,10 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_filter_release_waits_for_competing_finalizer_before_publish() {
+    fn coordinator_swap_right_releaser_waits_for_competing_finalizer() {
         let (acc, coord, _) = make_coordinator(2, 100, 10);
         let t0 = ticket(&coord, 0);
-        let _t1 = ticket(&coord, 1);
+        let t1 = ticket(&coord, 1);
 
         let peer_in_finish = TestGate::new();
         let release_peer = TestGate::new();
@@ -2174,9 +2228,13 @@ mod tests {
             releaser_waiting_hook.open();
         })));
 
-        // Cancel slot 0 first so the peer canceling slot 1 claims `Finalizing`
-        // and pauses before `mark_complete()`.
+        // Left overflow enters SampleRight; slot 0 is canceled directly
+        // (simulating a partition whose stream dropped during SampleRight)
+        // so the peer canceling slot 1 claims `Finalizing` and pauses before
+        // `mark_complete()`.
+        t0.on_batch(JoinSide::Left, 200, 1);
         acc.report_canceled_partition(0);
+        t0.on_eof(JoinSide::Right);
 
         let acc_peer = Arc::clone(&acc);
         let (peer, peer_done) = spawn_bounded(move || {
@@ -2190,10 +2248,12 @@ mod tests {
         );
         assert!(!acc.is_filter_complete_for_test());
 
-        let (t0_tx, t0_rx) = std::sync::mpsc::channel();
+        let (t1_tx, t1_rx) = std::sync::mpsc::channel();
         let (releaser, releaser_done) = spawn_bounded(move || {
-            t0.on_batch(JoinSide::Left, 200, 1);
-            t0_tx.send(t0).unwrap();
+            // Final right EOF: discharge runs with the coordinator lock
+            // released, so it parks while the competing finalizer finishes.
+            t1.on_eof(JoinSide::Right);
+            t1_tx.send(t1).unwrap();
         });
 
         assert!(
@@ -2210,9 +2270,34 @@ mod tests {
         drop(release_guard);
         join_bounded(peer, &peer_done, "competing finalizer");
         join_bounded(releaser, &releaser_done, "filter releaser");
-        let _t0 = t0_rx.recv().unwrap();
+        drop(t1_rx.recv().unwrap());
 
         assert!(acc.is_filter_complete_for_test());
-        assert_eq!(coord.phase(), Phase::SampleRight);
+        assert_eq!(coord.phase(), Phase::Decided(Decision::SwapRight));
+    }
+
+    #[test]
+    fn coordinator_late_stock_duplicate_detaches_to_preserve_single_slot_owner() {
+        let (acc, coord, _metrics) = make_coordinator(2, 100, 16);
+        let Claim::Adaptive(t0) = coord.claim(0) else {
+            panic!("p0 must receive Adaptive claim");
+        };
+        // Partition 0 crosses left and then right before partition 1 starts,
+        // committing `KeepLeft(RightCrossed)` while the filter stays live.
+        t0.on_batch(JoinSide::Left, 200, 1);
+        t0.on_batch(JoinSide::Right, 200, 1);
+        assert_eq!(
+            coord.phase(),
+            Phase::Decided(Decision::KeepLeft(Reason::RightCrossed))
+        );
+        assert!(!acc.is_filter_complete_for_test());
+
+        // Partition 1's first post-decision claim owns slot 1 (`Claim::Stock`).
+        assert!(matches!(coord.claim(1), Claim::Stock));
+        // A duplicate `execute(1)` MUST detach so dropping it cannot cancel
+        // slot 1 out from under partition 1's original stream.
+        assert!(matches!(coord.claim(1), Claim::StockDetached));
+        // Out-of-bounds partition also detaches cleanly.
+        assert!(matches!(coord.claim(2), Claim::StockDetached));
     }
 }
