@@ -1139,6 +1139,37 @@ config_namespace! {
         ///
         /// Disabled by default, set to a number greater than 0 for enabling it.
         pub hash_join_buffering_capacity: usize, default = 0
+
+        /// Join-wide byte threshold for runtime adaptive build-side selection in
+        /// partitioned hash joins.
+        ///
+        /// When greater than 0, eligible partitioned hash joins sample the planned
+        /// build (left) side before building the hash table. If that side finishes
+        /// within all sampling limits (this byte threshold plus internal batch and
+        /// row limits), the join keeps the planned build side and preserves its
+        /// dynamic-filter pushdown. When the planned build side's retained bytes
+        /// exceed this byte threshold, the join releases the dynamic filter to
+        /// `true`, samples the planned probe (right) side, and swaps build and
+        /// probe roles in-stream when the probe side completes within its
+        /// swap-eligibility budget. If instead only the internal batch or row
+        /// limit trips while retained bytes stay within this threshold, the join
+        /// keeps the planned build side and its dynamic-filter pushdown
+        /// immediately without sampling the probe side: a batch- or row-count
+        /// guard crossing is not evidence that the probe side is smaller.
+        ///
+        /// Probe-side swap eligibility is capped at `min(threshold_bytes, 32 MiB)`
+        /// effective bytes, charging an internal estimate of 16 bytes of hash-table
+        /// state per sampled probe row (the planned build side is never charged this
+        /// per-row estimate). These guards reject low-benefit swaps, such as
+        /// marginal near-tie swaps and large narrow-key probe sides whose memory
+        /// savings are negligible.
+        ///
+        /// Non-dynamic-filter cross-input dependencies between the left and right
+        /// inputs are not supported when adaptive mode is enabled (inputs must be
+        /// independent relational streams).
+        ///
+        /// Disabled by default (0).
+        pub hash_join_adaptive_build_side_threshold_bytes: usize, default = 0
     }
 }
 
@@ -3940,6 +3971,7 @@ impl Display for OutputFormat {
 mod tests {
     #[cfg(feature = "parquet")]
     use crate::assert_contains;
+    #[cfg(feature = "parquet")]
     use crate::config::TableParquetOptions;
     use crate::config::{
         ConfigEntry, ConfigExtension, ConfigField, ConfigFileType, ExtensionOptions,
