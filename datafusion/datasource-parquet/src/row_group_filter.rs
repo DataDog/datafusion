@@ -65,6 +65,11 @@ impl RowGroupAccessPlanFilter {
         self.access_plan.row_group_index_iter().count()
     }
 
+    /// Return true if at least one row group still needs to be scanned.
+    pub(crate) fn has_remaining_row_groups(&self) -> bool {
+        self.access_plan.row_group_index_iter().next().is_some()
+    }
+
     /// Return indexes of row groups that still need to be scanned.
     pub fn row_group_indexes(&self) -> impl Iterator<Item = usize> + '_ {
         self.access_plan.row_group_index_iter()
