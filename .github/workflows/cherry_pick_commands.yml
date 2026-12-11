@@ -1,0 +1,123 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Lets anyone who can comment on a cherry-pick PR into a `branch-<N>` release branch
+# re-run its failed CI jobs or merge it, without write access to the repository:
+#
+#   /rerun-failed              re-runs the failed jobs of the PR's latest commit
+#   /merge-cherry-pick <sha>   merges the PR if <sha> is still its HEAD and CI passed
+#
+# Comment-triggered workflows always run from the default branch, and never check out
+# the PR's code: they only call the GitHub API.
+name: Cherry-pick PR commands
+on:
+  issue_comment:
+    types: created
+
+permissions:
+  actions: write
+  checks: read
+  contents: write
+  pull-requests: write
+
+jobs:
+  command:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.issue.pull_request &&
+      (startsWith(github.event.comment.body, '/rerun-failed') ||
+       startsWith(github.event.comment.body, '/merge-cherry-pick'))
+    concurrency:
+      group: cherry-pick-command-${{ github.event.issue.number }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
+      # Read from the environment, never interpolated into the script: it is untrusted.
+      COMMENT: ${{ github.event.comment.body }}
+    steps:
+      - name: Run the command
+        run: |
+          set -euo pipefail
+
+          reply() { gh pr comment "$PR" --body "$1"; }
+
+          # Failures unrelated to the cherry-pick:
+          # - security_audit: advisories in dependencies already on the release branch.
+          # - wasm-pack: the wasm build is not used downstream.
+          # - datafusion-cli: only when Docker Hub refuses the MinIO image the tests start.
+          is_ignored() {
+            local name=$1 link=$2
+            case "$name" in
+              security_audit | "build and run with wasm-pack") return 0 ;;
+              "cargo test datafusion-cli (amd64)")
+                grep -q "Failed to start MinIO container" \
+                  <<< "$(gh api "repos/$GH_REPO/actions/jobs/${link##*/}/logs" 2>/dev/null)" ;;
+              *) return 1 ;;
+            esac
+          }
+
+          rerun_failed() {
+            local runs
+            runs=$(gh run list --commit "$HEAD" --status failure --json databaseId --jq '.[].databaseId')
+            if [ -z "$runs" ]; then
+              reply "No failed runs for \`$HEAD\`."
+              return
+            fi
+            for run in $runs; do
+              gh run rerun "$run" --failed
+            done
+            reply "Re-running the failed jobs of $(wc -w <<< "$runs") run(s) for \`$HEAD\`."
+          }
+
+          merge() {
+            local sha=$1 checks blocking=""
+            if [ "$sha" != "$HEAD" ]; then
+              reply "Not merging: the PR's HEAD is \`$HEAD\`. Check it, then comment \`/merge-cherry-pick $HEAD\`."
+              exit 1
+            fi
+            checks=$(gh pr checks "$PR" --json name,bucket,link || true)
+            if jq -e 'any(.[]; .bucket == "pending")' <<< "$checks" > /dev/null; then
+              reply "Not merging: CI is still running."
+              exit 1
+            fi
+            while IFS=$'\t' read -r name link; do
+              is_ignored "$name" "$link" || blocking+=$'\n'"- [$name]($link)"
+            done < <(jq -r '.[] | select(.bucket == "fail" or .bucket == "cancel") | [.name, .link] | @tsv' <<< "$checks")
+            if [ -n "$blocking" ]; then
+              reply "Not merging, these checks failed:$blocking"
+              exit 1
+            fi
+            # A merge commit keeps <sha> on the release branch, for anyone who pinned it.
+            gh pr merge "$PR" --merge --match-head-commit "$sha"
+            reply "Merged \`$sha\`."
+          }
+
+          pr=$(gh pr view "$PR" --json state,baseRefName,title,headRefOid)
+          HEAD=$(jq -r .headRefOid <<< "$pr")
+          if [ "$(jq -r .state <<< "$pr")" != OPEN ] \
+            || ! grep -qE '^branch-[0-9]+$' <<< "$(jq -r .baseRefName <<< "$pr")" \
+            || ! grep -qiE 'cherry[- ]pick' <<< "$(jq -r .title <<< "$pr")"; then
+            reply "These commands only work on open cherry-pick PRs into a \`branch-<N>\` release branch."
+            exit 1
+          fi
+
+          read -r command arg _ <<< "$(head -n 1 <<< "$COMMENT")"
+          case "$command" in
+            /rerun-failed) rerun_failed ;;
+            /merge-cherry-pick) merge "${arg:-}" ;;
+          esac
