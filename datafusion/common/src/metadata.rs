@@ -211,6 +211,47 @@ pub fn format_type_and_metadata(
     }
 }
 
+/// Merges the field or schema metadata of the inputs of a `UNION`.
+///
+/// Inputs are merged in order: keys present in only some inputs are kept, and
+/// when inputs disagree on a key's value, the last input wins. Inputs without
+/// metadata (e.g. `NULL` literals) contribute nothing.
+///
+/// # Example
+/// ```
+/// # use std::collections::HashMap;
+/// # use datafusion_common::metadata::merge_metadata_for_union;
+/// let first = HashMap::from([
+///     ("id".to_string(), "1".to_string()),
+///     ("only_first".to_string(), "a".to_string()),
+/// ]);
+/// let last = HashMap::from([("id".to_string(), "2".to_string())]);
+/// assert_eq!(
+///     merge_metadata_for_union([&first, &last]),
+///     HashMap::from([
+///         ("id".to_string(), "2".to_string()),
+///         ("only_first".to_string(), "a".to_string()),
+///     ]),
+/// );
+/// ```
+pub fn merge_metadata_for_union<'a>(
+    metadatas: impl IntoIterator<Item = &'a std::collections::HashMap<String, String>>,
+) -> std::collections::HashMap<String, String> {
+    metadatas.into_iter().fold(
+        std::collections::HashMap::new(),
+        |mut merged, metadata| {
+            if merged.is_empty() {
+                // Clone the map as-is rather than re-inserting each entry;
+                // for the common case of no metadata this clones nothing.
+                metadata.clone()
+            } else {
+                merged.extend(metadata.iter().map(|(k, v)| (k.clone(), v.clone())));
+                merged
+            }
+        },
+    )
+}
+
 /// Literal metadata
 ///
 /// Stores metadata associated with a literal expressions

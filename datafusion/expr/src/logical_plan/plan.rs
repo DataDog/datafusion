@@ -32,7 +32,6 @@ use super::invariants::{
 use crate::builder::{unique_field_aliases, unnest_with_options};
 use crate::expr::{
     Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
-    intersect_metadata_for_union,
 };
 use crate::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, normalize_cols, normalize_sorts,
@@ -56,7 +55,9 @@ use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion_common::cse::{NormalizeEq, Normalizeable};
 use datafusion_common::format::{ExplainAnalyzeCategories, ExplainFormat, MetricType};
-use datafusion_common::metadata::check_metadata_with_storage_equal;
+use datafusion_common::metadata::{
+    check_metadata_with_storage_equal, merge_metadata_for_union,
+};
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
@@ -3318,14 +3319,14 @@ impl Union {
 
                     let mut field =
                         Field::new(name, data_type.clone(), final_is_nullable);
-                    field.set_metadata(intersect_metadata_for_union(unmerged_metadata));
+                    field.set_metadata(merge_metadata_for_union(unmerged_metadata));
 
                     (None, Arc::new(field))
                 },
             )
             .collect::<Vec<(Option<TableReference>, _)>>();
 
-        let union_schema_metadata = intersect_metadata_for_union(
+        let union_schema_metadata = merge_metadata_for_union(
             inputs.iter().map(|input| input.schema().metadata()),
         );
 
@@ -3396,14 +3397,13 @@ impl Union {
                 };
 
                 let mut field = Field::new(&name, data_type.clone(), nullable);
-                let field_metadata = intersect_metadata_for_union(
-                    fields.iter().map(|field| field.metadata()),
-                );
+                let field_metadata =
+                    merge_metadata_for_union(fields.iter().map(|field| field.metadata()));
                 field.set_metadata(field_metadata);
                 Ok((None, Arc::new(field)))
             })
             .collect::<Result<_>>()?;
-        let union_schema_metadata = intersect_metadata_for_union(
+        let union_schema_metadata = merge_metadata_for_union(
             inputs.iter().map(|input| input.schema().metadata()),
         );
 
@@ -6749,6 +6749,80 @@ mod tests {
             unnest_plan.inputs().into_iter().cloned().collect();
         let rebuilt = unnest_plan.with_new_exprs(vec![], inputs)?;
         assert_eq!(rebuilt.schema(), unnest_plan.schema());
+
+        Ok(())
+    }
+
+    #[test]
+    fn union_conflicting_field_metadata_recompute_schema() -> Result<()> {
+        // Two union branches whose common column carries conflicting field
+        // metadata. When projection pushdown prunes the unused `y` column,
+        // `LogicalPlan::recompute_schema` rebuilds the union schema via
+        // `Union::try_new`, and the aggregate above the union is then rebuilt
+        // from that schema. The conflicting metadata must merge with "last one
+        // wins", matching both the analyzer's union coercion and the physical
+        // union, so the plan stays consistent end to end.
+        // See https://github.com/apache/datafusion/issues/26880
+        let schema_with_metadata = |field_id: &str, nullable: bool| {
+            Schema::new(vec![
+                Field::new("x", DataType::Int32, nullable).with_metadata(HashMap::from(
+                    [("id".to_string(), field_id.to_string())],
+                )),
+                Field::new("y", DataType::Int32, true),
+            ])
+        };
+
+        // The first branch's `x` is non-nullable; the second branch's is nullable.
+        let first_schema = schema_with_metadata("1", false);
+        let second_schema = schema_with_metadata("2", true);
+        let first = table_scan(Some("first"), &first_schema, None)?.build()?;
+        let second = table_scan(Some("second"), &second_schema, None)?.build()?;
+
+        let union =
+            Union::try_new_with_loose_types(vec![Arc::new(first), Arc::new(second)])?;
+        let aggregate = Aggregate::try_new(
+            Arc::new(LogicalPlan::Union(union.clone())),
+            vec![col("x")],
+            vec![],
+        )?;
+
+        // Simulate projection pushdown pruning the unused `y` column: every
+        // union input becomes a projection of `x` alone, keeping each
+        // branch's own field metadata, while the union keeps its now-stale
+        // two-column schema.
+        let pruned_inputs = union
+            .inputs
+            .iter()
+            .map(|input| {
+                let projection = Projection::try_new(vec![col("x")], Arc::clone(input))?;
+                Ok(Arc::new(LogicalPlan::Projection(projection)) as Arc<LogicalPlan>)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Because the stored schema is wider than the pruned inputs,
+        // `recompute_schema` rebuilds the union via `Union::try_new`.
+        let recomputed_union = LogicalPlan::Union(Union {
+            inputs: pruned_inputs,
+            schema: Arc::clone(&union.schema),
+        })
+        .recompute_schema()?;
+
+        // The aggregate is rebuilt on top of the pruned union.
+        let recomputed_aggregate = Aggregate::try_new(
+            Arc::new(recomputed_union.clone()),
+            aggregate.group_expr.clone(),
+            aggregate.aggr_expr.clone(),
+        )?;
+
+        let expected_metadata = HashMap::from([("id".to_string(), "2".to_string())]);
+        let union_schema = recomputed_union.schema();
+        assert_eq!(union_schema.fields().len(), 1);
+        assert!(union_schema.field(0).is_nullable());
+        assert_eq!(union_schema.field(0).metadata(), &expected_metadata);
+        assert_eq!(
+            recomputed_aggregate.schema.field(0).metadata(),
+            &expected_metadata
+        );
 
         Ok(())
     }
