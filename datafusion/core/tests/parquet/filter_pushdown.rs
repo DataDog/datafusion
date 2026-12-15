@@ -746,3 +746,102 @@ impl PredicateCacheTest {
         Ok(())
     }
 }
+
+/// A scan whose pushed down `RowFilter` rejects every row must still record
+/// the decoding and filtering work in `elapsed_compute`: rows are decoded
+/// before the filter drops them, so the metric can not be zero just because
+/// no rows reach the consumer. Asserts on the raw metric entries to also
+/// verify the timer restructuring does not register additional
+/// `elapsed_compute` entries beyond the stock `FileStream` and push decoder
+/// ones (the timer clones the `Time` metric, which shares the underlying
+/// counter instead of registering a second metric).
+#[tokio::test]
+async fn row_filter_rejects_all_rows_elapsed_compute() -> datafusion_common::Result<()> {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    // Even values only: `v % 2 = 1` can not be pruned by min/max statistics,
+    // so the `RowFilter` runs on every decoded row and rejects each one.
+    let values: Vec<i64> = (0..NUM_ROWS).map(|i| (i * 2) as i64).collect();
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(values))],
+    )?;
+
+    let tempdir = TempDir::new_in(Path::new("."))?;
+    // Several row groups so the scan crosses row group boundaries while the
+    // filter rejects every batch.
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(1024))
+        .build();
+    let test_parquet_file = TestParquetFile::try_new(
+        tempdir.path().join("data.parquet"),
+        props,
+        vec![batch],
+    )?;
+
+    // pushdown_filters turns the predicate into a `RowFilter` inside the scan
+    let ctx = SessionContext::new_with_config(
+        ParquetScanOptions {
+            pushdown_filters: true,
+            reorder_filters: false,
+            enable_page_index: false,
+        }
+        .config(),
+    );
+    let filter = (col("v") % lit(2_i64)).eq(lit(1_i64));
+    let exec = test_parquet_file.create_scan(&ctx, Some(filter))?;
+
+    let batches = collect(exec.clone(), ctx.task_ctx()).await?;
+    let batch = concat_batches(&test_parquet_file.schema(), &batches)?;
+    assert_eq!(
+        batch.num_rows(),
+        0,
+        "expected the row filter to reject all rows"
+    );
+
+    let metrics = TestParquetFile::parquet_metrics(&exec).expect("found parquet metrics");
+
+    // The row filter ran on every row of every row group
+    assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), NUM_ROWS);
+    assert_eq!(get_value(&metrics, "pushdown_rows_matched"), 0);
+
+    let elapsed_compute: Vec<(Option<usize>, usize)> = metrics
+        .iter()
+        .filter_map(|m| match m.value() {
+            MetricValue::ElapsedCompute(time) => Some((m.partition(), time.value())),
+            _ => None,
+        })
+        .collect();
+    // Two entries share the single partition: the `FileStream`'s own
+    // `BaselineMetrics` registration, which nothing times on this path and
+    // therefore stays at zero, and the push decoder's, whose transition
+    // timer the fix extends over the decoding work. The timer is created
+    // from a clone of the `Time` metric, which shares the underlying
+    // counter, so restructuring it must not register further entries.
+    assert_eq!(
+        elapsed_compute.len(),
+        2,
+        "expected exactly the file stream and push decoder elapsed_compute \
+         entries, got {elapsed_compute:?} in\n\n{metrics:#?}"
+    );
+    let timed: Vec<usize> = elapsed_compute
+        .iter()
+        .map(|(_, value)| *value)
+        .filter(|value| *value > 0)
+        .collect();
+    assert_eq!(
+        timed.len(),
+        1,
+        "only the push decoder's elapsed_compute entry should be timed, \
+         got {elapsed_compute:?}"
+    );
+    assert!(
+        timed[0] > 0,
+        "elapsed_compute must record the decode work behind rows the row \
+         filter rejected"
+    );
+    Ok(())
+}
