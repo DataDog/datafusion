@@ -47,7 +47,7 @@ use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::spill_manager::SpillManager;
 use crate::stream::EmptyRecordBatchStream;
-use crate::{RecordBatchStream, SendableRecordBatchStream};
+use crate::{InputOrderMode, RecordBatchStream, SendableRecordBatchStream};
 
 /// Hash aggregation can run the full logical aggregation in one operator. This
 /// stream implements the single stage for grouped hash aggregation.
@@ -212,6 +212,7 @@ impl SingleSpillContext {
         };
         final_agg.group_by = Arc::new(agg.group_by.as_final());
         final_agg.group_clustering_mode = GroupClusteringMode::Full;
+        final_agg.input_order_mode = InputOrderMode::Sorted;
 
         Ok(Self {
             final_agg,

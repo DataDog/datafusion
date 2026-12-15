@@ -169,7 +169,7 @@ use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
 use crate::{
     DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
-    SendableRecordBatchStream, Statistics,
+    InputOrderMode, SendableRecordBatchStream, Statistics,
 };
 use datafusion_common::config::ConfigOptions;
 use parking_lot::Mutex;
@@ -861,6 +861,8 @@ pub struct AggregateExec {
     required_input_ordering: Option<OrderingRequirements>,
     /// Describes which group keys are contiguous within each input partition.
     group_clustering_mode: GroupClusteringMode,
+    /// Backwards-compatible mirror of `group_clustering_mode` for DataFusion 55 callers.
+    input_order_mode: InputOrderMode,
     cache: Arc<PlanProperties>,
     /// During initialization, if the plan supports dynamic filtering (see [`AggrDynFilter`]),
     /// it is set to `Some(..)` regardless of whether it can be pushed down to a child node.
@@ -885,6 +887,7 @@ impl AggregateExec {
             required_input_ordering: self.required_input_ordering.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
             group_clustering_mode: self.group_clustering_mode.clone(),
+            input_order_mode: self.input_order_mode.clone(),
             cache: Arc::clone(&self.cache),
             mode: self.mode,
             group_by: Arc::clone(&self.group_by),
@@ -905,6 +908,7 @@ impl AggregateExec {
             required_input_ordering: self.required_input_ordering.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
             group_clustering_mode: self.group_clustering_mode.clone(),
+            input_order_mode: self.input_order_mode.clone(),
             cache: Arc::clone(&self.cache),
             mode: self.mode,
             group_by: Arc::clone(&self.group_by),
@@ -1044,6 +1048,14 @@ impl AggregateExec {
             aggr_expr.as_ref(),
         )?;
 
+        let input_order_mode = match &group_clustering_mode {
+            GroupClusteringMode::None => InputOrderMode::Linear,
+            GroupClusteringMode::Partial(indices) => {
+                InputOrderMode::PartiallySorted(indices.clone())
+            }
+            GroupClusteringMode::Full => InputOrderMode::Sorted,
+        };
+
         let mut exec = AggregateExec {
             mode,
             group_by,
@@ -1056,6 +1068,7 @@ impl AggregateExec {
             required_input_ordering,
             limit_options: None,
             group_clustering_mode,
+            input_order_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
         };
@@ -1451,6 +1464,11 @@ impl AggregateExec {
 
     pub fn group_clustering_mode(&self) -> &GroupClusteringMode {
         &self.group_clustering_mode
+    }
+
+    /// Backwards-compatible accessor for DataFusion 55 callers expecting [`InputOrderMode`].
+    pub fn input_order_mode(&self) -> &InputOrderMode {
+        &self.input_order_mode
     }
 
     /// Estimates output statistics for this aggregate node.
@@ -2322,6 +2340,7 @@ impl ExecutionPlan for AggregateExec {
             required_input_ordering: _,
             // Derived at construction from the input properties and `group_by`.
             group_clustering_mode: _,
+            input_order_mode: _,
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
