@@ -17,9 +17,12 @@
 
 #![cfg_attr(test, allow(clippy::needless_pass_by_value))]
 
+mod element_guarantee;
 mod file_pruner;
 mod pruning_predicate;
 
+pub use datafusion_common::pruning::{ElementRole, ElementTarget};
+pub use element_guarantee::ElementGuarantee;
 pub use file_pruner::FilePruner;
 pub use pruning_predicate::{
     MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate, PruningPredicateBuilder,

@@ -23,8 +23,8 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, cast::as_map_array, exec_err};
 use datafusion_expr::{
-    ArrayFunctionSignature, ColumnarValue, Documentation, ScalarFunctionArgs,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ArrayFunctionSignature, ColumnarValue, Documentation, ElementPruningSemantics,
+    ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use datafusion_macros::user_doc;
 use std::sync::Arc;
@@ -102,6 +102,10 @@ impl ScalarUDFImpl for MapKeysFunc {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        Some(ElementPruningSemantics::MapKeys)
     }
 }
 

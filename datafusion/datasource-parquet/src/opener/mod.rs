@@ -57,7 +57,7 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
+use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking, Literal};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -493,10 +493,10 @@ struct RowGroupsPrunedParquetOpen {
 /// Result of loading bloom filters needed for row-group pruning.
 struct BloomFiltersLoadedParquetOpen {
     prepared: RowGroupsPrunedParquetOpen,
-    /// Bloom filters loaded for each row group that remains under consideration.
-    ///
-    /// indexed by parquet row-group index
-    row_group_bloom_filters: Vec<BloomFilterStatistics>,
+    /// Bloom filters loaded for each row group that remains under consideration,
+    /// indexed by parquet row-group index. `None` when bloom filter pruning is
+    /// disabled or the predicate has no resolved scalar bloom-filter columns.
+    row_group_bloom_filters: Option<Vec<BloomFilterStatistics>>,
 }
 
 impl ParquetOpenState {
@@ -1210,14 +1210,42 @@ impl RowGroupsPrunedParquetOpen {
             .reader_metadata
             .metadata()
             .num_row_groups();
-        let mut row_group_bloom_filters =
-            vec![BloomFilterStatistics::new(); num_row_groups];
+        let mut row_group_bloom_filters = None;
 
         if let Some(predicate) =
             self.prepared.pruning_predicate.as_ref().map(|p| p.as_ref())
             && self.prepared.loaded.prepared.enable_bloom_filter
             && !self.row_groups.is_empty()
         {
+            let parquet_schema = self.prepared.loaded.reader_metadata.parquet_schema();
+            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
+                .literal_columns()
+                .into_iter()
+                .filter_map(|column_name| {
+                    let (column_idx, _) = parquet_column(
+                        parquet_schema,
+                        &self.prepared.loaded.prepared.physical_file_schema,
+                        &column_name,
+                    )?;
+                    Some((
+                        column_name,
+                        column_idx,
+                        parquet_schema.column(column_idx).physical_type(),
+                        parquet_schema.column(column_idx).type_length(),
+                    ))
+                })
+                .collect();
+
+            if parquet_columns.is_empty() {
+                let row_group_bloom_filters =
+                    is_constant_false(predicate.predicate_expr())
+                        .then(|| vec![BloomFilterStatistics::new(); num_row_groups]);
+                return Ok(BloomFiltersLoadedParquetOpen {
+                    prepared: self,
+                    row_group_bloom_filters,
+                });
+            }
+
             // Use the existing reader for bloom filter I/O;
             // replace with a fresh reader for decoding below.
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
@@ -1236,25 +1264,7 @@ impl RowGroupsPrunedParquetOpen {
                 mem::replace(&mut prepared.async_file_reader, replacement_reader),
                 reader_metadata,
             );
-            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
-                .literal_columns()
-                .into_iter()
-                .filter_map(|column_name| {
-                    let parquet_schema = builder.parquet_schema();
-                    let (column_idx, _) = parquet_column(
-                        parquet_schema,
-                        &prepared.physical_file_schema,
-                        &column_name,
-                    )?;
-                    Some((
-                        column_name,
-                        column_idx,
-                        parquet_schema.column(column_idx).physical_type(),
-                        parquet_schema.column(column_idx).type_length(),
-                    ))
-                })
-                .collect();
-
+            let mut loaded_filters = vec![BloomFilterStatistics::new(); num_row_groups];
             for idx in self.row_groups.row_group_indexes() {
                 let mut row_group_filters =
                     BloomFilterStatistics::with_capacity(parquet_columns.len());
@@ -1280,8 +1290,9 @@ impl RowGroupsPrunedParquetOpen {
                         *type_length,
                     );
                 }
-                row_group_bloom_filters[idx] = row_group_filters;
+                loaded_filters[idx] = row_group_filters;
             }
+            row_group_bloom_filters = Some(loaded_filters);
         }
 
         Ok(BloomFiltersLoadedParquetOpen {
@@ -1291,18 +1302,14 @@ impl RowGroupsPrunedParquetOpen {
     }
 }
 
+fn is_constant_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>()
+        .is_some_and(|lit| matches!(lit.value(), ScalarValue::Boolean(Some(false))))
+}
+
 impl BloomFiltersLoadedParquetOpen {
     /// Apply bloom filter pruning using already loaded bloom filters.
     fn prune_bloom_filters(mut self) -> RowGroupsPrunedParquetOpen {
-        let bloom_filter_eval_time = self
-            .prepared
-            .prepared
-            .loaded
-            .prepared
-            .metric_set
-            .bloom_filter_eval_time
-            .clone();
-        let _timer_guard = bloom_filter_eval_time.timer();
         if let Some(predicate) = self
             .prepared
             .prepared
@@ -1312,11 +1319,18 @@ impl BloomFiltersLoadedParquetOpen {
             && self.prepared.prepared.loaded.prepared.enable_bloom_filter
             && !self.prepared.row_groups.is_empty()
         {
-            self.prepared.row_groups.prune_by_bloom_filters(
-                predicate,
-                &self.prepared.prepared.loaded.prepared.metric_set,
-                &self.row_group_bloom_filters,
-            );
+            let metrics = &self.prepared.prepared.loaded.prepared.metric_set;
+            if let Some(row_group_bloom_filters) = &self.row_group_bloom_filters {
+                self.prepared.row_groups.prune_by_bloom_filters(
+                    predicate,
+                    metrics,
+                    row_group_bloom_filters,
+                );
+            } else {
+                metrics
+                    .row_groups_pruned_bloom_filter
+                    .add_matched(self.prepared.row_groups.remaining_row_group_count());
+            }
         }
 
         self.prepared
@@ -2100,6 +2114,12 @@ mod test {
         /// Enable page index.
         fn with_enable_page_index(mut self, enable: bool) -> Self {
             self.enable_page_index = enable;
+            self
+        }
+
+        /// Enable bloom filter pruning.
+        fn with_enable_bloom_filter(mut self, enable: bool) -> Self {
+            self.enable_bloom_filter = enable;
             self
         }
 
@@ -4047,6 +4067,167 @@ mod test {
             let stream = open_file(&morselizer, file).await.unwrap();
             let (_batches, rows) = count_batches_and_rows(stream).await;
             assert_eq!(rows, 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn element_pruning_virtual_column_and_scalar_bloom_skip() {
+        use arrow::array::{ListArray, StringArray};
+        use arrow::buffer::OffsetBuffer;
+        use datafusion_functions_nested::expr_fn::array_has;
+        use datafusion_physical_plan::metrics::MetricValue;
+        use parquet::arrow::RowNumber;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SingleUseReaderFactory {
+            inner: DefaultParquetFileReaderFactory,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl ParquetFileReaderFactory for SingleUseReaderFactory {
+            fn create_reader(
+                &self,
+                partition_index: usize,
+                partitioned_file: PartitionedFile,
+                metadata_size_hint: Option<usize>,
+                metrics: ParquetMetricSet,
+            ) -> Result<Box<dyn AsyncFileReader + Send>> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    return internal_err!("unexpected second create_reader call");
+                }
+                self.inner.create_reader(
+                    partition_index,
+                    partitioned_file,
+                    metadata_size_hint,
+                    metrics,
+                )
+            }
+        }
+
+        fn read_metrics(
+            metrics: &ExecutionPlanMetricsSet,
+            pruning_name: &str,
+        ) -> ((usize, usize, usize), usize) {
+            let mut pruning = (0, 0, 0);
+            let mut eval_ns = 0;
+            for m in metrics.clone_inner().iter() {
+                match m.value() {
+                    MetricValue::PruningMetrics {
+                        name,
+                        pruning_metrics,
+                    } if name == pruning_name => {
+                        pruning = (
+                            pruning_metrics.pruned(),
+                            pruning_metrics.matched(),
+                            pruning_metrics.fully_matched(),
+                        );
+                    }
+                    MetricValue::Time { name, time }
+                        if name == "bloom_filter_eval_time" =>
+                    {
+                        eval_ns += time.value();
+                    }
+                    _ => {}
+                }
+            }
+            (pruning, eval_ns)
+        }
+
+        // Shared 2-row-group List<Utf8> fixture (4 rows total, 2 rows per RG).
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let item_field = Arc::new(Field::new("item", DataType::Utf8, true));
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::List(Arc::clone(&item_field)),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&file_schema),
+            vec![Arc::new(ListArray::new(
+                item_field,
+                OffsetBuffer::from_lengths([2, 1, 2, 1]),
+                Arc::new(StringArray::from(vec!["x", "y", "z", "x", "w", "q"])),
+                None,
+            ))],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let path = "element_pruning_2rg.parquet";
+        let data_size =
+            write_parquet_batches(Arc::clone(&store), path, vec![batch], Some(props))
+                .await;
+        let file =
+            || PartitionedFile::new(path.to_string(), u64::try_from(data_size).unwrap());
+
+        // 1. Mixed element + virtual-column predicate: no panic and fully_matched == 0.
+        let rn_field = Arc::new(
+            Field::new("row_number", DataType::Int64, false)
+                .with_extension_type(RowNumber),
+        );
+        let table_schema = TableSchemaBuilder::new(Arc::clone(&file_schema))
+            .with_virtual_columns(vec![rn_field])
+            .build();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_projection(ProjectionExprs::from_indices(
+                &[0, 1],
+                table_schema.table_schema(),
+            ))
+            .with_predicate(logical2physical(
+                &array_has(col("tags"), lit("x")).and(col("row_number").gt(lit(2i64))),
+                table_schema.table_schema(),
+            ))
+            .with_table_schema(table_schema)
+            .with_pushdown_filters(false)
+            .with_row_group_stats_pruning(true)
+            .with_metrics(metrics.clone())
+            .build();
+        let (_, rows) =
+            count_batches_and_rows(open_file(&morselizer, file()).await.unwrap()).await;
+        assert_eq!(rows, 4);
+        assert_eq!(
+            read_metrics(&metrics, "row_groups_pruned_statistics").0,
+            (0, 2, 0)
+        );
+
+        // 2 & 3. Empty scalar Bloom candidates (`array_has` only -> 1 reader, 0 Bloom eval,
+        //    2 matched) and constant-false with stats disabled (1 reader, 2 pruned).
+        let bloom_cases = [
+            (array_has(col("tags"), lit("x")), true, 4, (0, 2, 0), true),
+            (lit(false), false, 0, (2, 0, 0), false),
+        ];
+        for (pred_expr, stats_pruning, expected_rows, expected_pruning, zero_eval) in
+            bloom_cases
+        {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let metrics = ExecutionPlanMetricsSet::new();
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&file_schema))
+                .with_predicate(logical2physical(&pred_expr, file_schema.as_ref()))
+                .with_row_group_stats_pruning(stats_pruning)
+                .with_enable_bloom_filter(true)
+                .with_parquet_file_reader_factory(Arc::new(SingleUseReaderFactory {
+                    inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+                    calls: Arc::clone(&calls),
+                }))
+                .with_metrics(metrics.clone())
+                .build();
+            let (_, rows) =
+                count_batches_and_rows(open_file(&morselizer, file()).await.unwrap())
+                    .await;
+            assert_eq!(rows, expected_rows);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let (pruning, eval_ns) =
+                read_metrics(&metrics, "row_groups_pruned_bloom_filter");
+            assert_eq!(pruning, expected_pruning);
+            if zero_eval {
+                assert_eq!(eval_ns, 0);
+            }
         }
     }
 }

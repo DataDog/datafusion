@@ -32,8 +32,8 @@ use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::{
-    ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility,
+    ColumnarValue, Documentation, ElementPruningSemantics, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_macros::user_doc;
 use itertools::Itertools as _;
@@ -121,6 +121,10 @@ impl ScalarUDFImpl for MakeArray {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        Some(ElementPruningSemantics::MakeArray)
     }
 }
 

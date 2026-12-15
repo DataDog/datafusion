@@ -350,10 +350,22 @@ impl RowGroupAccessPlanFilter {
         // considered fully matched when every referenced column is known non-null.
         // This is conservative for null-accepting predicates, but fully matched
         // row groups must not have false positives.
-        let mut columns = collect_columns(predicate.orig_expr())
-            .into_iter()
-            .filter(|column| arrow_schema.field(column.index()).is_nullable())
-            .collect::<Vec<_>>();
+        let mut columns = Vec::new();
+        for column in collect_columns(predicate.orig_expr()) {
+            let Some(field) = arrow_schema
+                .fields()
+                .get(column.index())
+                .filter(|field| field.name() == column.name())
+            else {
+                // Predicate references a column outside the file schema
+                // (for example, a virtual column when filter pushdown is off),
+                // so row-group statistics cannot prove the group fully matched.
+                return;
+            };
+            if field.is_nullable() {
+                columns.push(column);
+            }
+        }
         columns.sort_by(|a, b| {
             a.index()
                 .cmp(&b.index())

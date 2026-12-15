@@ -57,6 +57,39 @@ pub struct StructFieldMapping {
     pub fields: Vec<(Vec<ScalarValue>, usize)>,
 }
 
+/// Describes the nested element-containment pruning semantics of a
+/// [`ScalarUDFImpl`], if any.
+///
+/// Functions that return `Some(...)` from
+/// [`ScalarUDFImpl::element_pruning_semantics`] opt into nested element
+/// containment analysis without relying on function name matching. Because
+/// user-defined functions registered under a built-in name may have arbitrary
+/// semantics, element-containment pruning only trusts functions that explicitly
+/// declare these semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ElementPruningSemantics {
+    /// `f(haystack_list, needle)` evaluates to `true` only if `haystack_list`
+    /// contains `needle` (as in built-in `array_has`).
+    ArrayHas,
+    /// `f(list_a, list_b)` is symmetric and evaluates to `true` only if
+    /// `list_a` and `list_b` share at least one element (as in built-in
+    /// `array_has_any`).
+    ArrayHasAny,
+    /// `f(haystack_list, needles)` evaluates to `true` only if every element
+    /// of `needles` appears in `haystack_list` (as in built-in
+    /// `array_has_all`).
+    ArrayHasAll,
+    /// `f(map)` extracts the list of keys of `map` (as in built-in `map_keys`).
+    MapKeys,
+    /// `f(map)` extracts the list of values of `map` (as in built-in
+    /// `map_values`).
+    MapValues,
+    /// `f(e1, e2, ...)` constructs a list whose elements are exactly its
+    /// arguments (as in built-in `make_array`).
+    MakeArray,
+}
+
 /// Logical representation of a Scalar User Defined Function.
 ///
 /// A scalar function produces a single row output for each row of input. This
@@ -338,6 +371,11 @@ impl ScalarUDF {
         literal_args: &[Option<ScalarValue>],
     ) -> Option<StructFieldMapping> {
         self.inner.struct_field_mapping(literal_args)
+    }
+
+    /// See [`ScalarUDFImpl::element_pruning_semantics`] for more details.
+    pub fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        self.inner.element_pruning_semantics()
     }
 
     /// Updates bounds for child expressions, given a known interval for this
@@ -1042,6 +1080,24 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
         None
     }
 
+    /// Returns the [`ElementPruningSemantics`] of this function, if it obeys
+    /// the corresponding nested element-containment semantics.
+    ///
+    /// Defaults to `None` so user-defined functions—including functions
+    /// registered under the same name as a built-in—never participate in
+    /// element-containment pruning unless they explicitly declare this
+    /// contract.
+    ///
+    /// # Soundness
+    ///
+    /// DataFusion trusts this declaration during pruning. Returning an
+    /// inaccurate [`ElementPruningSemantics`] for a function whose evaluation
+    /// does not satisfy that variant's contract can cause unsound pruning and
+    /// silently discard matching rows.
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        None
+    }
+
     /// Returns the documentation for this Scalar UDF.
     ///
     /// Documentation can be accessed programmatically as well as generating
@@ -1223,6 +1279,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
         self.inner.placement(args)
+    }
+
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        self.inner.element_pruning_semantics()
     }
 }
 
