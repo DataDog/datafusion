@@ -19,12 +19,59 @@ use arrow::array::{Array, NullArray, UInt64Array};
 use arrow::array::{ArrayRef, BooleanArray};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use std::collections::HashSet;
+use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 use crate::error::DataFusionError;
 use crate::stats::Precision;
 use crate::{Column, Statistics};
 use crate::{ColumnStatistics, ScalarValue};
+
+/// Identifies which logical element leaf of a nested column is targeted for
+/// element-containment pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ElementRole {
+    /// Elements of a `List`, `LargeList`, `ListView`, `LargeListView`, or
+    /// `FixedSizeList` column.
+    ListItem,
+    /// Keys of a `Map` column.
+    MapKey,
+    /// Values of a `Map` column.
+    MapValue,
+}
+
+impl Display for ElementRole {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ListItem => f.write_str("list_item"),
+            Self::MapKey => f.write_str("map_key"),
+            Self::MapValue => f.write_str("map_value"),
+        }
+    }
+}
+
+/// Identifies a specific element leaf of a nested column (list item, map key,
+/// or map value) for element-containment pruning.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ElementTarget {
+    /// The nested column in the schema.
+    pub column: Column,
+    /// Which element leaf of [`Self::column`] is targeted.
+    pub role: ElementRole,
+}
+
+impl ElementTarget {
+    /// Create a new [`ElementTarget`] for `column` and `role`.
+    pub fn new(column: Column, role: ElementRole) -> Self {
+        Self { column, role }
+    }
+}
+
+impl Display for ElementTarget {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}[{}]", self.column.name, self.role)
+    }
+}
 
 /// A source of runtime statistical information to [`PruningPredicate`]s.
 ///
@@ -129,6 +176,43 @@ pub trait PruningStatistics {
         column: &Column,
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray>;
+
+    /// Returns a [`BooleanArray`] where each row indicates whether the nested
+    /// element leaf identified by `target` in the corresponding container may
+    /// contain **any** of the literal `values`.
+    ///
+    /// For example, Parquet Bloom Filters written on a `List` item leaf or a
+    /// `Map` key/value leaf can implement this method to prove that none of
+    /// `values` appear anywhere in a Row Group.
+    ///
+    /// The returned array has one row per container, with the following
+    /// meanings:
+    /// * `false` if **none** of `values` appear anywhere in `target` for that
+    ///   container (the container may be pruned).
+    /// * `true` or `null` if at least one of `values` may appear in `target`,
+    ///   or if membership is unknown (the container must be kept).
+    ///
+    /// Unlike [`Self::contained`], element-containment pruning is strictly
+    /// existential ("contains any of `values`") and never negated, because
+    /// repeated leaves are multi-valued per row.
+    ///
+    /// Implementations must return `true`, `null`, or `None` (unknown) whenever
+    /// they cannot prove absence under the predicate's equality semantics (for
+    /// example, unsupported types, mismatched logical/physical encodings, or
+    /// unavailable indexes).
+    ///
+    /// If these statistics cannot determine element membership for any
+    /// container, return `None` (the default).
+    ///
+    /// Note: the returned array must contain [`Self::num_containers`] rows.
+    #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
+    fn contained_elements(
+        &self,
+        _target: &ElementTarget,
+        _values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        None
+    }
 }
 
 /// Prune files based on their partition values.
@@ -516,6 +600,19 @@ impl PruningStatistics for CompositePruningStatistics {
     ) -> Option<BooleanArray> {
         for stats in &self.statistics {
             if let Some(array) = stats.contained(column, values) {
+                return Some(array);
+            }
+        }
+        None
+    }
+
+    fn contained_elements(
+        &self,
+        target: &ElementTarget,
+        values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        for stats in &self.statistics {
+            if let Some(array) = stats.contained_elements(target, values) {
                 return Some(array);
             }
         }
@@ -1248,5 +1345,72 @@ mod tests {
             ]);
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_element_target_and_composite_contained_elements() {
+        let target_list =
+            ElementTarget::new(Column::from_name("tags"), ElementRole::ListItem);
+        let target_key =
+            ElementTarget::new(Column::from_name("attrs"), ElementRole::MapKey);
+        let target_val =
+            ElementTarget::new(Column::from_name("attrs"), ElementRole::MapValue);
+
+        assert_eq!(target_list.to_string(), "tags[list_item]");
+        assert_eq!(target_key.to_string(), "attrs[map_key]");
+        assert_eq!(target_val.to_string(), "attrs[map_value]");
+        assert_ne!(target_key, target_val);
+
+        let partition_stats = partition_pruning_statistics_setup();
+        let values = HashSet::from([ScalarValue::from("x")]);
+        assert!(
+            partition_stats
+                .contained_elements(&target_list, &values)
+                .is_none()
+        );
+
+        struct MockElementStats(ElementTarget, BooleanArray);
+        impl PruningStatistics for MockElementStats {
+            fn min_values(&self, _: &Column) -> Option<ArrayRef> {
+                None
+            }
+            fn max_values(&self, _: &Column) -> Option<ArrayRef> {
+                None
+            }
+            fn num_containers(&self) -> usize {
+                self.1.len()
+            }
+            fn null_counts(&self, _: &Column) -> Option<ArrayRef> {
+                None
+            }
+            fn row_counts(&self) -> Option<ArrayRef> {
+                None
+            }
+            fn contained(
+                &self,
+                _: &Column,
+                _: &HashSet<ScalarValue>,
+            ) -> Option<BooleanArray> {
+                None
+            }
+            fn contained_elements(
+                &self,
+                target: &ElementTarget,
+                _: &HashSet<ScalarValue>,
+            ) -> Option<BooleanArray> {
+                (target == &self.0).then(|| self.1.clone())
+            }
+        }
+
+        let expected = BooleanArray::from(vec![Some(false), None]);
+        let composite = CompositePruningStatistics::new(vec![
+            Box::new(partition_stats),
+            Box::new(MockElementStats(target_key.clone(), expected.clone())),
+        ]);
+        assert_eq!(
+            composite.contained_elements(&target_key, &values),
+            Some(expected)
+        );
+        assert!(composite.contained_elements(&target_val, &values).is_none());
     }
 }

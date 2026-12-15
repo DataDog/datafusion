@@ -33,8 +33,8 @@ use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::ExprSimplifyResult;
 use datafusion_expr::{
-    ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDFImpl, Signature,
-    Volatility, in_list,
+    ColumnarValue, Documentation, ElementPruningSemantics, Expr, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, Volatility, in_list,
 };
 use datafusion_macros::user_doc;
 use datafusion_physical_expr_common::datum::compare_with_eq;
@@ -224,6 +224,10 @@ impl ScalarUDFImpl for ArrayHas {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        Some(ElementPruningSemantics::ArrayHas)
     }
 }
 
@@ -1058,6 +1062,10 @@ impl ScalarUDFImpl for ArrayHasAll {
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
+
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        Some(ElementPruningSemantics::ArrayHasAll)
+    }
 }
 
 #[user_doc(
@@ -1133,6 +1141,10 @@ impl ScalarUDFImpl for ArrayHasAny {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
+    }
+
+    fn element_pruning_semantics(&self) -> Option<ElementPruningSemantics> {
+        Some(ElementPruningSemantics::ArrayHasAny)
     }
 }
 

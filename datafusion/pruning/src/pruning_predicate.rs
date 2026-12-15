@@ -35,6 +35,7 @@ use datafusion_physical_plan::metrics::Count;
 use log::{debug, trace};
 
 use datafusion_common::error::Result;
+use datafusion_common::pruning::ElementTarget;
 use datafusion_common::tree_node::{TransformedResult, TreeNodeRecursion};
 use datafusion_common::{
     _internal_datafusion_err, Column, DFSchema, assert_eq_or_internal_err,
@@ -49,6 +50,8 @@ use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
+
+use crate::element_guarantee::ElementGuarantee;
 
 /// Used to prove that arbitrary predicates (boolean expression) can not
 /// possibly evaluate to `true` given information about a column provided by
@@ -249,9 +252,10 @@ use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 /// ## Predicate Evaluation
 /// The PruningPredicate works in two passes
 ///
-/// **First pass**:  For each `LiteralGuarantee` calls
-/// [`PruningStatistics::contained`] and rules out containers where the
-/// LiteralGuarantees are not satisfied
+/// **First pass**: For each `LiteralGuarantee` calls
+/// [`PruningStatistics::contained`] and for each [`ElementGuarantee`] calls
+/// [`PruningStatistics::contained_elements`], ruling out containers where any
+/// guarantee is not satisfied.
 ///
 /// **Second Pass**: Evaluates the rewritten expression using the
 /// min/max/null_counts/row_counts values for each column for each container. For any
@@ -378,6 +382,11 @@ pub struct PruningPredicate {
     ///
     /// See [`PruningPredicate::literal_guarantees`] for more details.
     literal_guarantees: Vec<LiteralGuarantee>,
+    /// [`ElementGuarantee`]s used to try and prove nested list/map element-containment
+    /// predicates can not possibly evaluate to `true`.
+    ///
+    /// See [`PruningPredicate::element_guarantees`] for more details.
+    element_guarantees: Vec<ElementGuarantee>,
 }
 
 /// Build a pruning predicate from an optional predicate expression.
@@ -522,6 +531,7 @@ impl<'a> PruningPredicateBuilder<'a> {
         let predicate_expr =
             PhysicalExprSimplifier::new(&predicate_schema).simplify(predicate_expr)?;
         let literal_guarantees = LiteralGuarantee::analyze(&predicate);
+        let element_guarantees = ElementGuarantee::analyze(&predicate, &file_schema);
 
         Ok(PruningPredicate {
             schema: file_schema,
@@ -529,6 +539,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             required_columns,
             orig_expr: predicate,
             literal_guarantees,
+            element_guarantees,
         })
     }
 }
@@ -619,7 +630,8 @@ impl PruningPredicate {
         &self,
         statistics: &S,
     ) -> Result<Vec<bool>> {
-        let mut builder = BoolVecBuilder::new(statistics.num_containers());
+        let num_containers = statistics.num_containers();
+        let mut builder = BoolVecBuilder::new(num_containers);
 
         // Try to prove the predicate can't be true for the containers based on
         // literal guarantees
@@ -647,6 +659,29 @@ impl PruningPredicate {
                 }
                 // if all containers are pruned (has rows that DEFINITELY DO NOT pass the predicate)
                 // can return early without evaluating the rest of predicates.
+                if builder.check_all_pruned() {
+                    return Ok(builder.build());
+                }
+            }
+        }
+
+        // Try to prove the predicate can't be true for the containers based on
+        // element guarantees (nested list/map element containment)
+        for element_guarantee in &self.element_guarantees {
+            if let Some(results) = statistics.contained_elements(
+                element_guarantee.target(),
+                element_guarantee.literals(),
+            ) {
+                if results.len() != num_containers {
+                    debug!(
+                        "Ignoring contained_elements mask for {} with length {} (expected {})",
+                        element_guarantee.target(),
+                        results.len(),
+                        num_containers
+                    );
+                    continue;
+                }
+                builder.combine_array(&results);
                 if builder.check_all_pruned() {
                     return Ok(builder.build());
                 }
@@ -691,14 +726,26 @@ impl PruningPredicate {
         &self.literal_guarantees
     }
 
+    /// Returns a reference to the element guarantees
+    ///
+    /// Note that **All** [`ElementGuarantee`]s must be satisfied for the
+    /// expression to possibly be `true`. If any is not satisfied, the
+    /// expression is guaranteed to be `null` or `false`.
+    #[cfg(test)]
+    pub(crate) fn element_guarantees(&self) -> &[ElementGuarantee] {
+        &self.element_guarantees
+    }
+
     /// Returns true if this pruning predicate can not prune anything.
     ///
-    /// This happens if the predicate is a literal `true`  and
-    /// literal_guarantees is empty.
+    /// This happens if the predicate is a literal `true`,
+    /// `literal_guarantees` is empty, and `element_guarantees` is empty.
     ///
     /// This can happen when a predicate is simplified to a constant `true`
     pub fn always_true(&self) -> bool {
-        is_always_true(&self.predicate_expr) && self.literal_guarantees.is_empty()
+        is_always_true(&self.predicate_expr)
+            && self.literal_guarantees.is_empty()
+            && self.element_guarantees.is_empty()
     }
 
     pub fn required_columns(&self) -> &RequiredColumns {
@@ -720,6 +767,22 @@ impl PruningPredicate {
             // avoid duplicates
             .filter(|name| seen.insert(*name))
             .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// Deduplicated nested element targets that may be passed to
+    /// [`PruningStatistics::contained_elements`] during pruning.
+    ///
+    /// Callers can use this to load only the nested element indexes (such as
+    /// Parquet Bloom Filters on list items or map keys/values) needed by this
+    /// predicate.
+    pub fn element_targets(&self) -> Vec<ElementTarget> {
+        let mut seen = HashSet::new();
+        self.element_guarantees
+            .iter()
+            .map(ElementGuarantee::target)
+            .filter(|target| seen.insert(*target))
+            .cloned()
             .collect()
     }
 }
@@ -6060,5 +6123,300 @@ mod tests {
         let expected =
             "c1_null_count@2 != row_count@3 AND c1_min@0 <= a AND a <= c1_max@1";
         assert_eq!(res.to_string(), expected);
+    }
+
+    fn nested_test_schema() -> SchemaRef {
+        let list_utf8 =
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let map_entries_field = Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let map_utf8 = DataType::Map(Arc::new(map_entries_field), false);
+
+        Arc::new(Schema::new(vec![
+            Field::new("tags", list_utf8, true),
+            Field::new("attrs", map_utf8, true),
+            Field::new("id", DataType::Int32, false),
+        ]))
+    }
+
+    /// Mock [`PruningStatistics`] supporting per-container element sets,
+    /// optional `id` min/max stats, or a raw `contained_elements` mask override
+    /// (for short, long, all-null, or absent masks).
+    struct ElementMockStats {
+        num_containers: usize,
+        elements: HashMap<ElementTarget, Vec<Option<Vec<String>>>>,
+        raw_mask: Option<Option<BooleanArray>>,
+        id_min: Option<Vec<i32>>,
+        id_max: Option<Vec<i32>>,
+    }
+
+    impl ElementMockStats {
+        fn new(num_containers: usize) -> Self {
+            Self {
+                num_containers,
+                elements: HashMap::new(),
+                raw_mask: None,
+                id_min: None,
+                id_max: None,
+            }
+        }
+
+        fn with_elements(
+            mut self,
+            col_name: &str,
+            role: datafusion_common::pruning::ElementRole,
+            containers: Vec<Option<Vec<&str>>>,
+        ) -> Self {
+            assert_eq!(containers.len(), self.num_containers);
+            let target = ElementTarget::new(Column::from_name(col_name), role);
+            let owned = containers
+                .into_iter()
+                .map(|c| c.map(|vals| vals.into_iter().map(str::to_string).collect()))
+                .collect();
+            self.elements.insert(target, owned);
+            self
+        }
+
+        fn with_raw_mask(mut self, mask: Option<Vec<Option<bool>>>) -> Self {
+            self.raw_mask = Some(mask.map(BooleanArray::from));
+            self
+        }
+
+        fn with_id_range(mut self, min: Vec<i32>, max: Vec<i32>) -> Self {
+            assert_eq!(min.len(), self.num_containers);
+            assert_eq!(max.len(), self.num_containers);
+            self.id_min = Some(min);
+            self.id_max = Some(max);
+            self
+        }
+    }
+
+    impl PruningStatistics for ElementMockStats {
+        fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+            self.id_min
+                .as_ref()
+                .filter(|_| column.name == "id")
+                .map(|v| Arc::new(Int32Array::from(v.clone())) as ArrayRef)
+        }
+
+        fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+            self.id_max
+                .as_ref()
+                .filter(|_| column.name == "id")
+                .map(|v| Arc::new(Int32Array::from(v.clone())) as ArrayRef)
+        }
+
+        fn num_containers(&self) -> usize {
+            self.num_containers
+        }
+
+        fn null_counts(&self, _column: &Column) -> Option<ArrayRef> {
+            None
+        }
+
+        fn row_counts(&self) -> Option<ArrayRef> {
+            None
+        }
+
+        fn contained(
+            &self,
+            _column: &Column,
+            _values: &HashSet<ScalarValue>,
+        ) -> Option<BooleanArray> {
+            None
+        }
+
+        #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
+        fn contained_elements(
+            &self,
+            target: &ElementTarget,
+            values: &HashSet<ScalarValue>,
+        ) -> Option<BooleanArray> {
+            if let Some(mask) = &self.raw_mask {
+                return mask.clone();
+            }
+            let containers = self.elements.get(target)?;
+            let results: Vec<Option<bool>> = containers
+                .iter()
+                .map(|maybe_elems| {
+                    maybe_elems.as_ref().map(|elems| {
+                        values.iter().any(|v| match v {
+                            ScalarValue::Utf8(Some(s)) => elems.iter().any(|e| e == s),
+                            _ => true,
+                        })
+                    })
+                })
+                .collect();
+            Some(BooleanArray::from(results))
+        }
+    }
+
+    fn build_nested_predicate(expr: &Expr) -> PruningPredicate {
+        let schema = nested_test_schema();
+        let phys = logical2physical(expr, schema.as_ref());
+        PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(phys)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_element_guarantee_always_true_and_targets() {
+        use datafusion_common::pruning::ElementRole;
+
+        let schema = nested_test_schema();
+        let expr = logical2physical(&array_has(col("tags"), lit("x")), schema.as_ref());
+        let errors = Count::new();
+        let predicate = build_pruning_predicate(expr, &schema, &errors)
+            .expect("pure array_has predicate must not be discarded as always_true");
+        assert!(!predicate.always_true());
+        assert_eq!(predicate.element_guarantees().len(), 1);
+        assert_eq!(
+            predicate.element_targets(),
+            vec![ElementTarget::new(
+                Column::from_name("tags"),
+                ElementRole::ListItem
+            )]
+        );
+        assert_eq!(errors.value(), 0);
+
+        let negated =
+            logical2physical(&array_has(col("tags"), lit("x")).not(), schema.as_ref());
+        assert!(build_pruning_predicate(negated, &schema, &errors).is_none());
+    }
+
+    #[test]
+    fn test_element_guarantee_prune_basic_and_counterexample() {
+        use datafusion_common::pruning::ElementRole;
+
+        // Basic + unknown (null) + absent (None)
+        let pred = build_nested_predicate(&array_has(col("tags"), lit("x")));
+        let stats = ElementMockStats::new(4).with_elements(
+            "tags",
+            ElementRole::ListItem,
+            vec![None, Some(vec!["y"]), Some(vec!["x", "z"]), Some(vec!["z"])],
+        );
+        assert_eq!(pred.prune(&stats).unwrap(), vec![true, false, true, false]);
+        assert_eq!(
+            pred.prune(&ElementMockStats::new(3)).unwrap(),
+            vec![true, true, true]
+        );
+
+        // (array_has(tags, 'x') OR array_has(tags, 'y'))
+        //   AND (array_has(tags, 'y') OR array_has(tags, 'z'))
+        // Row ['x', 'z'] must be kept (proves AND never intersects sets).
+        let lhs = array_has(col("tags"), lit("x")).or(array_has(col("tags"), lit("y")));
+        let rhs = array_has(col("tags"), lit("y")).or(array_has(col("tags"), lit("z")));
+        let pred = build_nested_predicate(&lhs.and(rhs));
+        assert_eq!(pred.element_guarantees().len(), 2);
+        let stats = ElementMockStats::new(4).with_elements(
+            "tags",
+            ElementRole::ListItem,
+            vec![
+                Some(vec!["x", "z"]),
+                Some(vec!["x", "w"]),
+                Some(vec!["z", "w"]),
+                Some(vec!["y"]),
+            ],
+        );
+        assert_eq!(pred.prune(&stats).unwrap(), vec![true, false, false, true]);
+    }
+
+    #[test]
+    fn test_element_guarantee_prune_map_isolation_and_min_max() {
+        use datafusion_common::pruning::ElementRole;
+        use datafusion_functions_nested::expr_fn::{array_has_all, map_keys, map_values};
+
+        // Map key vs value isolation on the same column `attrs`
+        let map_pred = build_nested_predicate(
+            &array_has(map_keys(col("attrs")), lit("env"))
+                .is_true()
+                .and(array_has(map_values(col("attrs")), lit("prod"))),
+        );
+        assert_eq!(
+            map_pred.element_targets(),
+            vec![
+                ElementTarget::new(Column::from_name("attrs"), ElementRole::MapKey),
+                ElementTarget::new(Column::from_name("attrs"), ElementRole::MapValue),
+            ]
+        );
+        let map_stats = ElementMockStats::new(3)
+            .with_elements(
+                "attrs",
+                ElementRole::MapKey,
+                vec![Some(vec!["env"]), Some(vec!["env"]), Some(vec!["prod"])],
+            )
+            .with_elements(
+                "attrs",
+                ElementRole::MapValue,
+                vec![Some(vec!["prod"]), Some(vec!["dev"]), Some(vec!["env"])],
+            );
+        assert_eq!(
+            map_pred.prune(&map_stats).unwrap(),
+            vec![true, false, false]
+        );
+
+        // Combined with scalar min/max (`id > 100`) and early exit when all pruned
+        let combined = build_nested_predicate(
+            &array_has_all(col("tags"), make_array(vec![lit("a"), lit("b")]))
+                .and(col("id").gt(lit(100i32))),
+        );
+        let stats = ElementMockStats::new(3)
+            .with_elements(
+                "tags",
+                ElementRole::ListItem,
+                vec![
+                    Some(vec!["a", "b"]),
+                    Some(vec!["a", "b"]),
+                    Some(vec!["a", "c"]),
+                ],
+            )
+            .with_id_range(vec![50, 1, 50], vec![200, 50, 200]);
+        assert_eq!(combined.prune(&stats).unwrap(), vec![true, false, false]);
+
+        let all_pruned = ElementMockStats::new(2).with_elements(
+            "tags",
+            ElementRole::ListItem,
+            vec![Some(vec!["c"]), Some(vec!["d"])],
+        );
+        assert_eq!(combined.prune(&all_pruned).unwrap(), vec![false, false]);
+    }
+
+    #[test]
+    fn test_element_guarantee_malformed_and_unknown_masks_preserve_min_max() {
+        let predicate = build_nested_predicate(
+            &array_has(col("tags"), lit("x")).and(col("id").gt(lit(100i32))),
+        );
+
+        // Short, long, all-null, and absent (`None`) masks all fail open while
+        // valid scalar min/max pruning (`id > 100`) still prunes container 1.
+        let masks = [
+            ("short", Some(vec![Some(false), Some(false)])),
+            (
+                "long",
+                Some(vec![Some(false), Some(false), Some(false), Some(false)]),
+            ),
+            ("null", Some(vec![None, None, None])),
+            ("absent", None),
+        ];
+        for (label, mask) in masks {
+            let stats = ElementMockStats::new(3)
+                .with_raw_mask(mask)
+                .with_id_range(vec![50, 1, 50], vec![200, 50, 200]);
+            assert_eq!(
+                predicate.prune(&stats).unwrap(),
+                vec![true, false, true],
+                "mask case `{label}` must fail open without blocking min/max pruning"
+            );
+        }
     }
 }
