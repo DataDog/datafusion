@@ -2101,3 +2101,576 @@ async fn prune_like_prefix() {
         .test_row_group_prune()
         .await;
 }
+
+mod element_bloom_pruning {
+    use std::sync::Arc;
+
+    use arrow::array::{
+        Array, ArrayRef, DictionaryArray, Float64Array, Int32Array, Int64Array,
+        LargeStringArray, ListArray, MapArray, StringArray, StringViewArray, StructArray,
+        UInt32Array, UInt64Array,
+    };
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{Int32Type, SchemaRef};
+    use arrow::record_batch::RecordBatch;
+    use arrow_schema::{DataType, Field, Fields, Schema};
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{
+        DataFrame, ParquetReadOptions, SessionConfig, SessionContext,
+    };
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{Expr, col};
+    use datafusion_functions_nested::expr_fn::array_has;
+    use datafusion_physical_plan::metrics::MetricValue;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_writer::ArrowWriterOptions;
+    use parquet::column::writer::ColumnWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::ColumnPath;
+    use tempfile::NamedTempFile;
+
+    use crate::parquet::utils::MetricsFinder;
+
+    fn col_path(parts: &[&str]) -> ColumnPath {
+        ColumnPath::new(parts.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    fn write_parquet(
+        schema: SchemaRef,
+        batches: &[RecordBatch],
+        props: WriterProperties,
+        skip_arrow_metadata: bool,
+    ) -> NamedTempFile {
+        let file = tempfile::Builder::new()
+            .suffix(".parquet")
+            .tempfile()
+            .unwrap();
+        let opts = ArrowWriterOptions::new()
+            .with_properties(props)
+            .with_skip_arrow_metadata(skip_arrow_metadata);
+        let mut w =
+            ArrowWriter::try_new_with_options(file.reopen().unwrap(), schema, opts)
+                .unwrap();
+        for b in batches {
+            w.write(b).unwrap();
+        }
+        w.close().unwrap();
+        file
+    }
+
+    async fn exec_df(ctx: &SessionContext, df: DataFrame) -> (Vec<i32>, usize, usize) {
+        let plan = df.create_physical_plan().await.unwrap();
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort();
+        let (mut pruned, mut matched) = (0, 0);
+        for m in MetricsFinder::find_metrics(plan.as_ref()).unwrap().iter() {
+            if let MetricValue::PruningMetrics {
+                name,
+                pruning_metrics,
+            } = m.value()
+                && name == "row_groups_pruned_bloom_filter"
+            {
+                pruned += pruning_metrics.pruned();
+                matched += pruning_metrics.matched();
+            }
+        }
+        (ids, pruned, matched)
+    }
+
+    async fn ctx_for(
+        file: &NamedTempFile,
+        bloom: bool,
+        pushdown: bool,
+    ) -> SessionContext {
+        let mut cfg = SessionConfig::new();
+        cfg.options_mut().execution.parquet.bloom_filter_on_read = bloom;
+        cfg.options_mut().execution.parquet.pushdown_filters = pushdown;
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.register_parquet(
+            "t",
+            file.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .unwrap();
+        ctx
+    }
+
+    async fn sql_where(file: &NamedTempFile, pred: &str) -> (Vec<i32>, usize, usize) {
+        sql_where_opts(file, pred, true, false).await
+    }
+
+    async fn sql_where_opts(
+        file: &NamedTempFile,
+        pred: &str,
+        bloom: bool,
+        pushdown: bool,
+    ) -> (Vec<i32>, usize, usize) {
+        let ctx = ctx_for(file, bloom, pushdown).await;
+        let q = format!("SELECT id FROM t WHERE {pred}");
+        let df = ctx.sql(&q).await.unwrap();
+        exec_df(&ctx, df).await
+    }
+
+    async fn run_filter(
+        file: &NamedTempFile,
+        filter: Expr,
+        bloom: bool,
+    ) -> (Vec<i32>, usize, usize) {
+        let ctx = ctx_for(file, bloom, false).await;
+        let t = ctx.table("t").await.unwrap();
+        let df = t.filter(filter).unwrap().select_columns(&["id"]).unwrap();
+        exec_df(&ctx, df).await
+    }
+
+    fn write_list(
+        col_name: &str,
+        item_type: DataType,
+        rgs: Vec<ArrayRef>,
+        coerce: bool,
+        skip_meta: bool,
+        bloom: bool,
+    ) -> NamedTempFile {
+        let item = Arc::new(Field::new("item", item_type, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(col_name, DataType::List(Arc::clone(&item)), true),
+        ]));
+        let batches: Vec<RecordBatch> = rgs
+            .into_iter()
+            .enumerate()
+            .map(|(i, vals)| {
+                let list = ListArray::new(
+                    Arc::clone(&item),
+                    OffsetBuffer::from_lengths([vals.len()]),
+                    vals,
+                    None,
+                );
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(vec![i32::try_from(i).unwrap()])),
+                        Arc::new(list),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let leaf = if coerce { "element" } else { "item" };
+        let path = col_path(&[col_name, "list", leaf]);
+        let mut b = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .set_coerce_types(coerce)
+            .set_statistics_enabled(EnabledStatistics::Chunk);
+        if bloom {
+            b = b
+                .set_column_bloom_filter_enabled(path.clone(), true)
+                .set_column_bloom_filter_fpp(path, 0.001);
+        }
+        write_parquet(schema, &batches, b.build(), skip_meta)
+    }
+
+    fn map_batch(
+        schema: &SchemaRef,
+        entries_field: &Arc<Field>,
+        rows: &[(i32, &[(&str, &str)])],
+    ) -> RecordBatch {
+        let (mut ids, mut lens, mut keys, mut vals) = (vec![], vec![], vec![], vec![]);
+        for &(id, pairs) in rows {
+            ids.push(id);
+            lens.push(pairs.len());
+            for &(k, v) in pairs {
+                keys.push(k);
+                vals.push(v);
+            }
+        }
+        let DataType::Struct(ef) = entries_field.data_type() else {
+            unreachable!()
+        };
+        let entries = StructArray::new(
+            ef.clone(),
+            vec![
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(StringArray::from(vals)) as ArrayRef,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            Arc::clone(entries_field),
+            OffsetBuffer::from_lengths(lens),
+            entries,
+            None,
+            false,
+        );
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![Arc::new(Int32Array::from(ids)), Arc::new(map)],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_element_bloom_list_operators_and_naming() {
+        let rgs = || -> Vec<ArrayRef> {
+            vec![
+                Arc::new(StringArray::from(vec!["a", "c"])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+            ]
+        };
+
+        // Run the full operator matrix once on default Arrow ("item") naming.
+        let file = write_list("tags", DataType::Utf8, rgs(), false, false, true);
+        let matrix = [
+            ("array_has(tags, 'x')", vec![2], 2, 1),
+            ("array_has(tags, 'absent')", vec![], 3, 0),
+            ("array_has_any(tags, ['b', 'x'])", vec![1, 2], 1, 2),
+            ("array_has_all(tags, ['a', 'b'])", vec![1], 2, 1),
+            (
+                "array_has(tags, 'a') AND array_has(tags, 'c')",
+                vec![0],
+                2,
+                1,
+            ),
+            // Soundness counterexample: (a OR b) AND (b OR c) must retain RG 0 (['a', 'c'])
+            (
+                "(array_has(tags, 'a') OR array_has(tags, 'b')) \
+                 AND (array_has(tags, 'b') OR array_has(tags, 'c'))",
+                vec![0, 1],
+                1,
+                2,
+            ),
+            ("id >= 1 AND array_has(tags, 'a')", vec![1], 1, 1),
+        ];
+        for (pred, ids, p, m) in matrix {
+            assert_eq!(sql_where(&file, pred).await, (ids, p, m), "pred: {pred}");
+        }
+
+        // Verify coerced "element" naming with and without Arrow metadata.
+        for skip_meta in [false, true] {
+            let f = write_list("tags", DataType::Utf8, rgs(), true, skip_meta, true);
+            assert_eq!(sql_where(&f, "array_has(tags, 'x')").await, (vec![2], 2, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_element_bloom_map_isolation_and_bare_map_filtering() {
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Utf8, true),
+            ])),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "attrs",
+                DataType::Map(Arc::clone(&entries_field), false),
+                true,
+            ),
+        ]));
+        let map_props = |entry: &str, coerce: bool, with_val: bool, max_rows: usize| {
+            let kp = col_path(&["attrs", entry, "key"]);
+            let mut b = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(max_rows))
+                .set_coerce_types(coerce)
+                .set_column_bloom_filter_enabled(kp.clone(), true)
+                .set_column_bloom_filter_fpp(kp, 0.001);
+            if with_val {
+                let vp = col_path(&["attrs", entry, "value"]);
+                b = b
+                    .set_column_bloom_filter_enabled(vp.clone(), true)
+                    .set_column_bloom_filter_fpp(vp, 0.001);
+            }
+            b.build()
+        };
+        // RG 0 has "swap_token" only as key; RG 1 has "swap_token" only as value.
+        let batches = vec![
+            map_batch(
+                &schema,
+                &entries_field,
+                &[(0, &[("swap_token", "v0"), ("common_k", "v_rg0")])],
+            ),
+            map_batch(
+                &schema,
+                &entries_field,
+                &[(1, &[("k1", "swap_token"), ("common_k", "v_rg1")])],
+            ),
+            map_batch(&schema, &entries_field, &[(2, &[("k2", "v2")])]),
+        ];
+
+        for (coerce, skip_meta, entry, full) in [
+            (false, false, "entries", true),
+            (true, false, "key_value", false),
+            (true, true, "key_value", false),
+        ] {
+            let f = write_parquet(
+                Arc::clone(&schema),
+                &batches,
+                map_props(entry, coerce, true, 1),
+                skip_meta,
+            );
+            let mut cases = vec![
+                ("array_has(map_keys(attrs), 'swap_token')", vec![0], 2, 1),
+                ("array_has(map_values(attrs), 'swap_token')", vec![1], 2, 1),
+            ];
+            if full {
+                cases.extend([
+                    (
+                        "array_has(map_keys(attrs), 'common_k') AND array_has(map_values(attrs), 'v_rg1')",
+                        vec![1],
+                        2,
+                        1,
+                    ),
+                    ("array_has_any(map_keys(attrs), ['k1', 'k2'])", vec![1, 2], 1, 2),
+                ]);
+            }
+            for (pred, ids, p, m) in cases {
+                assert_eq!(sql_where(&f, pred).await, (ids, p, m));
+            }
+        }
+
+        // Key-only SBBF: value query fails open; scalar + map query works with pushdown on.
+        let key_only = write_parquet(
+            Arc::clone(&schema),
+            &batches,
+            map_props("entries", false, false, 1),
+            false,
+        );
+        assert_eq!(
+            sql_where(&key_only, "array_has(map_values(attrs), 'v2')").await,
+            (vec![2], 0, 3)
+        );
+        assert_eq!(
+            sql_where_opts(
+                &key_only,
+                "id >= 1 AND array_has(map_keys(attrs), 'k2')",
+                true,
+                true,
+            )
+            .await,
+            (vec![2], 1, 1)
+        );
+
+        // Bare map-only SQL over multi-row RGs: RG0 pruned AND non-matching row in
+        // surviving RG1 excluded by parent FilterExec under both pushdown modes.
+        let multi = write_parquet(
+            Arc::clone(&schema),
+            &[
+                map_batch(
+                    &schema,
+                    &entries_field,
+                    &[(0, &[("other_a", "v0")]), (1, &[("other_b", "v1")])],
+                ),
+                map_batch(
+                    &schema,
+                    &entries_field,
+                    &[(2, &[("target_k", "v2")]), (3, &[("non_matching", "v3")])],
+                ),
+            ],
+            map_props("entries", false, false, 2),
+            false,
+        );
+        for pushdown in [false, true] {
+            assert_eq!(
+                sql_where_opts(
+                    &multi,
+                    "array_has(map_keys(attrs), 'target_k')",
+                    true,
+                    pushdown,
+                )
+                .await,
+                (vec![2], 1, 1),
+                "pushdown={pushdown}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_element_bloom_integers_and_narrow_int_fail_open() {
+        let arrs = |a: ArrayRef, b: ArrayRef, c: ArrayRef| vec![a, b, c];
+        let supported: Vec<(DataType, Vec<ArrayRef>, Vec<ScalarValue>, ScalarValue)> = vec![
+            (
+                DataType::Int32,
+                arrs(
+                    Arc::new(Int32Array::from(vec![-1, i32::MIN])),
+                    Arc::new(Int32Array::from(vec![100, 200])),
+                    Arc::new(Int32Array::from(vec![300, 400])),
+                ),
+                vec![(-1i32).into(), i32::MIN.into()],
+                999_999i32.into(),
+            ),
+            (
+                DataType::Int64,
+                arrs(
+                    Arc::new(Int64Array::from(vec![-1, i64::MIN])),
+                    Arc::new(Int64Array::from(vec![1000, 2000])),
+                    Arc::new(Int64Array::from(vec![3000, 4000])),
+                ),
+                vec![(-1i64).into(), i64::MIN.into()],
+                999_999_999i64.into(),
+            ),
+            (
+                DataType::UInt32,
+                arrs(
+                    Arc::new(UInt32Array::from(vec![u32::MAX, 3_000_000_000])),
+                    Arc::new(UInt32Array::from(vec![100, 200])),
+                    Arc::new(UInt32Array::from(vec![300, 400])),
+                ),
+                vec![u32::MAX.into(), 3_000_000_000u32.into()],
+                999_999u32.into(),
+            ),
+            (
+                DataType::UInt64,
+                arrs(
+                    Arc::new(UInt64Array::from(vec![u64::MAX, 10_000_000_000_000])),
+                    Arc::new(UInt64Array::from(vec![1000, 2000])),
+                    Arc::new(UInt64Array::from(vec![3000, 4000])),
+                ),
+                vec![u64::MAX.into(), 10_000_000_000_000u64.into()],
+                999_999_999u64.into(),
+            ),
+        ];
+        for (dt, rgs, hits, miss) in supported {
+            let f = write_list("nums", dt.clone(), rgs, false, false, true);
+            for hit in hits {
+                let expr = array_has(col("nums"), Expr::Literal(hit, None));
+                assert_eq!(run_filter(&f, expr, true).await, (vec![0], 2, 1), "{dt:?}");
+            }
+            let expr = array_has(col("nums"), Expr::Literal(miss, None));
+            assert_eq!(run_filter(&f, expr, true).await, (vec![], 3, 0), "{dt:?}");
+        }
+
+        // Low-level INT_8 fixture: physical `255i32` hashed in SBBF, decoded as `-1i8`.
+        let pq_schema = Arc::new(
+            parse_message_type(
+                "message schema { REQUIRED INT32 id; OPTIONAL GROUP nums (LIST) { REPEATED GROUP list { OPTIONAL INT32 item (INT_8); } } }",
+            )
+            .unwrap(),
+        );
+        let low = tempfile::Builder::new()
+            .suffix(".parquet")
+            .tempfile()
+            .unwrap();
+        let path = col_path(&["nums", "list", "item"]);
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_column_bloom_filter_enabled(path.clone(), true)
+                .set_column_bloom_filter_fpp(path, 0.001)
+                .build(),
+        );
+        let mut writer =
+            SerializedFileWriter::new(low.reopen().unwrap(), pq_schema, props).unwrap();
+        for (id, phys) in [(0i32, 255i32), (1i32, 10i32)] {
+            let mut rg = writer.next_row_group().unwrap();
+            for (val, def, rep) in [
+                (id, None, None),
+                (phys, Some(&[3i16][..]), Some(&[0i16][..])),
+            ] {
+                let mut col = rg.next_column().unwrap().unwrap();
+                let ColumnWriter::Int32ColumnWriter(w) = col.untyped() else {
+                    unreachable!()
+                };
+                w.write_batch(&[val], def, rep).unwrap();
+                col.close().unwrap();
+            }
+            rg.close().unwrap();
+        }
+        writer.close().unwrap();
+
+        let expr = array_has(
+            col("nums"),
+            Expr::Literal(ScalarValue::Int8(Some(-1)), None),
+        );
+        assert_eq!(run_filter(&low, expr.clone(), true).await, (vec![0], 0, 2));
+        assert_eq!(run_filter(&low, expr, false).await.0, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_element_bloom_string_variants_dictionary_and_fail_open() {
+        let dict_dt =
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let d0: DictionaryArray<Int32Type> = ["dict_a", "dict_b"].into_iter().collect();
+        let d1: DictionaryArray<Int32Type> = ["dict_c", "dict_d"].into_iter().collect();
+
+        for (dt, rgs, needle) in [
+            (
+                DataType::LargeUtf8,
+                vec![
+                    Arc::new(LargeStringArray::from(vec!["alpha", "beta"])) as ArrayRef,
+                    Arc::new(LargeStringArray::from(vec!["gamma", "delta"])),
+                ],
+                "gamma",
+            ),
+            (
+                DataType::Utf8View,
+                vec![
+                    Arc::new(StringViewArray::from(vec!["view_a", "view_b"])) as ArrayRef,
+                    Arc::new(StringViewArray::from(vec!["view_c", "view_d"])),
+                ],
+                "view_d",
+            ),
+            (
+                dict_dt,
+                vec![Arc::new(d0) as ArrayRef, Arc::new(d1)],
+                "dict_c",
+            ),
+        ] {
+            let f = write_list("tags", dt, rgs, false, false, true);
+            assert_eq!(
+                sql_where(&f, &format!("array_has(tags, '{needle}')")).await,
+                (vec![1], 1, 1)
+            );
+        }
+
+        // Missing SBBF and unsupported Float64 leaf both fail open with exact results.
+        let no_bloom = write_list(
+            "tags",
+            DataType::Utf8,
+            vec![
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(StringArray::from(vec!["b"])),
+                Arc::new(StringArray::from(vec!["c"])),
+            ],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            sql_where(&no_bloom, "array_has(tags, 'b')").await,
+            (vec![1], 0, 3)
+        );
+        let f64_file = write_list(
+            "vals",
+            DataType::Float64,
+            vec![
+                Arc::new(Float64Array::from(vec![-0.0, 1.5])),
+                Arc::new(Float64Array::from(vec![2.5, 3.5])),
+                Arc::new(Float64Array::from(vec![4.5, 5.5])),
+            ],
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            sql_where(&f64_file, "array_has(vals, 1.5)").await,
+            (vec![0], 0, 3)
+        );
+    }
+}
