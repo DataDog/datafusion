@@ -131,13 +131,21 @@ fn analyze_expr(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Vec<ElementGua
     let expr = strip_truth_wrappers(expr);
 
     // Conjunction (`AND`): collect guarantees from every conjunct without
-    // intersecting sets.
+    // intersecting sets, deduplicating singleton guarantees in O(1) time.
     let conjuncts = split_conjunction(expr);
     if conjuncts.len() > 1 {
         let mut guarantees = Vec::new();
+        #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
+        let mut seen_singletons: HashSet<(ElementTarget, ScalarValue)> = HashSet::new();
         for conjunct in conjuncts {
             for guarantee in analyze_expr(conjunct, schema) {
-                push_unique(&mut guarantees, guarantee);
+                if guarantee.literals.len() == 1
+                    && let Some(lit) = guarantee.literals.iter().next()
+                    && !seen_singletons.insert((guarantee.target.clone(), lit.clone()))
+                {
+                    continue;
+                }
+                guarantees.push(guarantee);
             }
         }
         return guarantees;
@@ -205,12 +213,13 @@ fn analyze_scalar_function(
         }
         ElementPruningSemantics::ArrayHasAll => {
             let (target, lits) = extract_target_and_literals(lhs, rhs, schema)?;
+            #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
+            let mut seen = HashSet::with_capacity(lits.len());
             let mut guarantees = Vec::with_capacity(lits.len());
             for lit in lits {
-                push_unique(
-                    &mut guarantees,
-                    ElementGuarantee::single(target.clone(), lit),
-                );
+                if seen.insert(lit.clone()) {
+                    guarantees.push(ElementGuarantee::single(target.clone(), lit));
+                }
             }
             Some(guarantees)
         }
@@ -422,12 +431,6 @@ fn extract_list_scalar_values(scalar: &ScalarValue) -> Option<ArrayRef> {
         ScalarValue::ListView(arr) => Some(arr.value(0)),
         ScalarValue::LargeListView(arr) => Some(arr.value(0)),
         _ => None,
-    }
-}
-
-fn push_unique(guarantees: &mut Vec<ElementGuarantee>, guarantee: ElementGuarantee) {
-    if !guarantees.contains(&guarantee) {
-        guarantees.push(guarantee);
     }
 }
 
@@ -1113,5 +1116,36 @@ mod tests {
                 "{variant}"
             );
         }
+    }
+
+    #[test]
+    fn test_array_has_all_large_needle_list_and_conjunction() {
+        const DISTINCT: i32 = 10_000;
+        const DUPLICATES: i32 = 1_000;
+
+        let field = Arc::new(Field::new("item", DataType::Int32, true));
+        let values: Vec<i32> = (0..DISTINCT).chain(0..DUPLICATES).collect();
+        let list = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([values.len()]),
+            Arc::new(Int32Array::from(values)) as ArrayRef,
+            None,
+        );
+        let list_lit = Expr::Literal(ScalarValue::List(Arc::new(list)), None);
+
+        let expr = array_has_all(col("nums"), list_lit.clone())
+            .and(array_has_all(col("nums"), list_lit))
+            .and(array_has(col("nums"), lit(DISTINCT)));
+
+        let guarantees = analyze(expr);
+        assert_eq!(guarantees.len(), (DISTINCT + 1) as usize);
+        assert_eq!(
+            guarantees.first(),
+            Some(&guarantee("nums", ElementRole::ListItem, [0i32]))
+        );
+        assert_eq!(
+            guarantees.last(),
+            Some(&guarantee("nums", ElementRole::ListItem, [DISTINCT]))
+        );
     }
 }
