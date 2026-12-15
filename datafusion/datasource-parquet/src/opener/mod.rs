@@ -1322,7 +1322,6 @@ impl RowGroupsPrunedParquetOpen {
             }
 
             if !element_columns.is_empty() {
-                let file_metadata = self.prepared.loaded.reader_metadata.metadata();
                 let prepared = &mut self.prepared.loaded.prepared;
                 for idx in self.row_groups.row_group_indexes() {
                     let rg_meta = file_metadata.row_group(idx);

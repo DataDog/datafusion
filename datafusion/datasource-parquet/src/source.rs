@@ -803,6 +803,19 @@ impl FileSource for ParquetSource {
                             pruning_predicate.predicate_expr(),
                             guarantees.join(", ")
                         )?;
+                        let element_guarantees = pruning_predicate.element_guarantees();
+                        if !element_guarantees.is_empty() {
+                            let mut formatted = element_guarantees
+                                .iter()
+                                .map(|item| format!("{item}"))
+                                .collect_vec();
+                            formatted.sort();
+                            write!(
+                                f,
+                                ", required_element_guarantees=[{}]",
+                                formatted.join(", ")
+                            )?;
+                        }
                     }
                 };
                 Ok(())
@@ -853,9 +866,13 @@ impl FileSource for ParquetSource {
         for f in &filters {
             match f.discriminant {
                 PushedDown::Yes => allowed_filters.push(Arc::clone(&f.predicate)),
-                PushedDown::No => allowed_filters.extend(
-                    extract_element_pruning_conjuncts(&f.predicate, pushable_schema),
-                ),
+                PushedDown::No if self.bloom_filter_on_read() => {
+                    allowed_filters.extend(extract_element_pruning_conjuncts(
+                        &f.predicate,
+                        pushable_schema,
+                    ));
+                }
+                PushedDown::No => {}
             }
         }
         if allowed_filters.is_empty() {
@@ -2200,5 +2217,52 @@ mod tests {
         assert!(!pred_str.contains("row_number"), "got: {pred_str}");
         assert!(!pred_str.contains("100"), "got: {pred_str}");
         assert!(!pred_str.contains("random"), "got: {pred_str}");
+    }
+
+    #[test]
+    fn test_try_pushdown_filters_skips_map_element_conjuncts_when_bloom_filter_disabled()
+    {
+        use arrow::datatypes::{DataType, Field, Fields, Schema};
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_datasource::TableSchema;
+        use datafusion_expr::{col, lit as logical_lit};
+        use datafusion_functions_nested::expr_fn::{array_has, map_keys};
+        use datafusion_physical_expr::planner::logical2physical;
+
+        let map_type = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                ])),
+                false,
+            )),
+            false,
+        );
+        let file_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("m", map_type, true),
+        ]));
+        let table_schema = TableSchema::from(file_schema);
+        let full_schema = Arc::clone(table_schema.table_schema());
+        let source = ParquetSource::new(table_schema)
+            .with_pushdown_filters(true)
+            .with_bloom_filter_on_read(false);
+
+        let filter = logical2physical(
+            &array_has(map_keys(col("m")), logical_lit("k")),
+            &full_schema,
+        );
+
+        let prop = source
+            .try_pushdown_filters(vec![filter], &ConfigOptions::default())
+            .expect("try_pushdown_filters must not error");
+        assert_eq!(prop.filters.len(), 1);
+        assert!(matches!(prop.filters[0], PushedDown::No));
+        assert!(
+            prop.updated_node.is_none(),
+            "expected no scan predicate when bloom_filter_on_read is disabled"
+        );
     }
 }
