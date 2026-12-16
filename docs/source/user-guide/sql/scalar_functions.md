@@ -4479,7 +4479,7 @@ get_field(expression1, expression2)
 
 Tests a signed BIGINT against a complete Spark 4.1 JVM BloomFilter version 2 blob. Returns false when definitely absent and true when possibly present (false positives are possible).
 
-Despite its name, this function does not accept Parquet split-block Bloom filters or Spark V1. The blob contains four big-endian i32 fields (version 2, positive hash count, seed, positive word count), followed by exactly word count big-endian 64-bit words.
+Despite its name, this function does not accept Parquet split-block Bloom filters or Spark V1. The blob contains four big-endian i32 fields (version 2, positive hash count, seed, positive word count), followed by exactly word count big-endian 64-bit words. Spark's public producer cannot emit more hashes than stored bits; such counts are rejected.
 
 NULL inputs return NULL. Malformed non-null blobs and unsupported versions are errors, even when the key is NULL. Supports Binary, LargeBinary and BinaryView, including values extracted from MAP<STRING, BINARY> with `filters['key']`; a missing map key returns NULL.
 

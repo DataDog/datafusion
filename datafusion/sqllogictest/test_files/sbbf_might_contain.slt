@@ -224,3 +224,8 @@ SELECT sbbf_might_contain('not binary', 42::BIGINT);
 
 statement error sbbf_might_contain expects a BIGINT key
 SELECT sbbf_might_contain(decode('000000020000000100000000000000010000000000000000', 'hex'), 'not a BIGINT');
+
+# Public Spark create cannot produce more hashes than stored bits.
+# An all-ones word would otherwise force every declared hash to be evaluated.
+statement error sbbf_might_contain: invalid hash count
+SELECT sbbf_might_contain(decode('00000002000000410000000000000001ffffffffffffffff', 'hex'), 42::BIGINT);
