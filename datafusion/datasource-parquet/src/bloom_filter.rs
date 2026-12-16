@@ -21,8 +21,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::element_leaf::ElementLeafEncoding;
 use arrow::array::{ArrayRef, BooleanArray};
-use datafusion_common::pruning::PruningStatistics;
+use datafusion_common::pruning::{ElementTarget, PruningStatistics};
 use datafusion_common::{Column, ScalarValue};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
@@ -36,6 +37,11 @@ use parquet::data_type::Decimal;
 pub struct BloomFilterStatistics {
     /// Per-column Bloom filters keyed by predicate column name.
     column_sbbf: HashMap<String, ColumnBloomFilter>,
+    /// Loaded nested-leaf Bloom filters keyed by Parquet leaf column index.
+    leaf_sbbf: HashMap<usize, Sbbf>,
+    /// Logical [`ElementTarget`]s resolved to their Parquet leaf column index
+    /// and validated SBBF probe encoding.
+    element_leaves: HashMap<ElementTarget, (usize, ElementLeafEncoding)>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +54,39 @@ struct ColumnBloomFilter {
     type_length: i32,
 }
 
+/// Checks whether `value` may be present in `sbbf` using the exact physical
+/// byte representation written by Parquet for `encoding`.
+///
+/// Returns `None` if `value` is null or does not match `encoding` so the
+/// caller fails open without pruning.
+fn check_element_scalar(
+    sbbf: &Sbbf,
+    encoding: ElementLeafEncoding,
+    value: &ScalarValue,
+) -> Option<bool> {
+    let mut value = value;
+    while let ScalarValue::Dictionary(_, inner) = value {
+        value = inner.as_ref();
+    }
+    match (encoding, value) {
+        (
+            ElementLeafEncoding::Utf8,
+            ScalarValue::Utf8(Some(v))
+            | ScalarValue::LargeUtf8(Some(v))
+            | ScalarValue::Utf8View(Some(v)),
+        ) => Some(sbbf.check(&v.as_str())),
+        (ElementLeafEncoding::Int32, ScalarValue::Int32(Some(v))) => Some(sbbf.check(v)),
+        (ElementLeafEncoding::Int64, ScalarValue::Int64(Some(v))) => Some(sbbf.check(v)),
+        (ElementLeafEncoding::UInt32, ScalarValue::UInt32(Some(v))) => {
+            Some(sbbf.check(v))
+        }
+        (ElementLeafEncoding::UInt64, ScalarValue::UInt64(Some(v))) => {
+            Some(sbbf.check(v))
+        }
+        _ => None,
+    }
+}
+
 impl BloomFilterStatistics {
     /// Create an empty [`BloomFilterStatistics`]
     pub fn new() -> Self {
@@ -58,6 +97,8 @@ impl BloomFilterStatistics {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             column_sbbf: HashMap::with_capacity(capacity),
+            leaf_sbbf: HashMap::new(),
+            element_leaves: HashMap::new(),
         }
     }
 
@@ -70,6 +111,9 @@ impl BloomFilterStatistics {
         ty: Type,
         type_length: i32,
     ) {
+        if sbbf.num_blocks() == 0 {
+            return;
+        }
         self.column_sbbf.insert(
             column.into(),
             ColumnBloomFilter {
@@ -78,6 +122,22 @@ impl BloomFilterStatistics {
                 type_length,
             },
         );
+    }
+
+    /// Add a Bloom filter for a nested element leaf identified by `target`
+    /// and its Parquet physical leaf `column_idx`.
+    pub(crate) fn insert_element(
+        &mut self,
+        target: ElementTarget,
+        column_idx: usize,
+        sbbf: Sbbf,
+        encoding: ElementLeafEncoding,
+    ) {
+        if sbbf.num_blocks() == 0 {
+            return;
+        }
+        self.leaf_sbbf.insert(column_idx, sbbf);
+        self.element_leaves.insert(target, (column_idx, encoding));
     }
 
     /// Helper function for checking if [`Sbbf`] filter contains [`ScalarValue`].
@@ -229,6 +289,26 @@ impl PruningStatistics for BloomFilterStatistics {
         };
 
         Some(BooleanArray::from(vec![contains]))
+    }
+
+    fn contained_elements(
+        &self,
+        target: &ElementTarget,
+        values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        if values.is_empty() {
+            return None;
+        }
+        let &(column_idx, encoding) = self.element_leaves.get(target)?;
+        let sbbf = self.leaf_sbbf.get(&column_idx)?;
+
+        for value in values {
+            // A positive SBBF probe means "may contain"; an unencodable needle fails open.
+            if check_element_scalar(sbbf, encoding, value)? {
+                return Some(BooleanArray::from(vec![None]));
+            }
+        }
+        Some(BooleanArray::from(vec![Some(false)]))
     }
 }
 
@@ -714,5 +794,153 @@ mod tests {
         );
 
         Ok(pruned_row_groups)
+    }
+
+    #[test]
+    // ScalarValue has interior mutability but is intentionally used as hash key
+    #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
+    fn test_contained_elements_encoding_isolation_and_fail_open() {
+        use datafusion_common::pruning::ElementRole;
+
+        let target =
+            |n: &str, r: ElementRole| ElementTarget::new(Column::from_name(n), r);
+        let probe = |s: &BloomFilterStatistics,
+                     n: &str,
+                     r: ElementRole,
+                     vals: Vec<ScalarValue>| {
+            s.contained_elements(&target(n, r), &vals.into_iter().collect())
+        };
+        let sbbf_with = |f: fn(&mut Sbbf)| {
+            let mut bf = Sbbf::new_with_ndv_fpp(10, 0.001).unwrap();
+            f(&mut bf);
+            bf
+        };
+
+        let mut stats = BloomFilterStatistics::new();
+        stats.insert_element(
+            target("m", ElementRole::MapKey),
+            1,
+            sbbf_with(|b| b.insert(&"only_key")),
+            ElementLeafEncoding::Utf8,
+        );
+        stats.insert_element(
+            target("m", ElementRole::MapValue),
+            2,
+            sbbf_with(|b| b.insert(&"only_val")),
+            ElementLeafEncoding::Utf8,
+        );
+        stats.insert_element(
+            target("i32_list", ElementRole::ListItem),
+            3,
+            sbbf_with(|b| {
+                b.insert(&-1i32);
+                b.insert(&i32::MIN);
+            }),
+            ElementLeafEncoding::Int32,
+        );
+        stats.insert_element(
+            target("u32_list", ElementRole::ListItem),
+            4,
+            sbbf_with(|b| b.insert(&(u32::MAX as i32))),
+            ElementLeafEncoding::UInt32,
+        );
+        stats.insert_element(
+            target("u64_list", ElementRole::ListItem),
+            5,
+            sbbf_with(|b| b.insert(&(u64::MAX as i64))),
+            ElementLeafEncoding::UInt64,
+        );
+        // Zero-block SBBF is ignored on insert so probes fail open without panicking
+        stats.insert_element(
+            target("empty_bf", ElementRole::ListItem),
+            6,
+            Sbbf::new(&[]),
+            ElementLeafEncoding::Utf8,
+        );
+
+        let may_contain = Some(BooleanArray::from(vec![None]));
+        let absent = Some(BooleanArray::from(vec![Some(false)]));
+        let dict_key = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::from("only_key")),
+        );
+
+        let cases = [
+            // Fail-open cases: 0-block SBBF, missing target, empty needle set, mismatched/null needle
+            ("empty_bf", ElementRole::ListItem, vec!["x".into()], None),
+            ("missing", ElementRole::ListItem, vec!["x".into()], None),
+            ("m", ElementRole::MapKey, vec![], None),
+            (
+                "m",
+                ElementRole::MapKey,
+                vec!["absent".into(), 1i32.into()],
+                None,
+            ),
+            (
+                "m",
+                ElementRole::MapKey,
+                vec!["absent".into(), ScalarValue::Utf8(None)],
+                None,
+            ),
+            // Key/value isolation on same map column `m` + string/dict variants
+            (
+                "m",
+                ElementRole::MapKey,
+                vec![ScalarValue::Utf8View(Some("only_key".into()))],
+                may_contain.clone(),
+            ),
+            (
+                "m",
+                ElementRole::MapKey,
+                vec![dict_key],
+                may_contain.clone(),
+            ),
+            (
+                "m",
+                ElementRole::MapKey,
+                vec![ScalarValue::LargeUtf8(Some("only_val".into()))],
+                absent.clone(),
+            ),
+            (
+                "m",
+                ElementRole::MapValue,
+                vec!["only_key".into()],
+                absent.clone(),
+            ),
+            // Int32 negatives, UInt32::MAX, UInt64::MAX
+            (
+                "i32_list",
+                ElementRole::ListItem,
+                vec![(-1i32).into()],
+                may_contain.clone(),
+            ),
+            (
+                "i32_list",
+                ElementRole::ListItem,
+                vec![i32::MIN.into()],
+                may_contain.clone(),
+            ),
+            (
+                "i32_list",
+                ElementRole::ListItem,
+                vec![42i32.into()],
+                absent,
+            ),
+            (
+                "u32_list",
+                ElementRole::ListItem,
+                vec![u32::MAX.into()],
+                may_contain.clone(),
+            ),
+            (
+                "u64_list",
+                ElementRole::ListItem,
+                vec![u64::MAX.into()],
+                may_contain,
+            ),
+        ];
+        for (col, role, vals, expected) in cases {
+            assert_eq!(probe(&stats, col, role, vals), expected, "{col}/{role:?}");
+        }
     }
 }

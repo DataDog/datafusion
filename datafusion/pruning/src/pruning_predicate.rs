@@ -731,8 +731,7 @@ impl PruningPredicate {
     /// Note that **All** [`ElementGuarantee`]s must be satisfied for the
     /// expression to possibly be `true`. If any is not satisfied, the
     /// expression is guaranteed to be `null` or `false`.
-    #[cfg(test)]
-    pub(crate) fn element_guarantees(&self) -> &[ElementGuarantee] {
+    pub fn element_guarantees(&self) -> &[ElementGuarantee] {
         &self.element_guarantees
     }
 
