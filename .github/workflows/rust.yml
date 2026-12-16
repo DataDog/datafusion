@@ -570,7 +570,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - name: Install cargo-msrv
-        run: cargo install cargo-msrv
+        run: cargo install cargo-msrv --version 0.18.4 --locked
       - name: Check datafusion
         working-directory: datafusion/core
         run: |
