@@ -885,3 +885,169 @@ fn roundtrip_parquet_exec_range_output_partitioning() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn roundtrip_parquet_exec_preserves_element_pruning_predicate() -> Result<()> {
+    use arrow::array::{ArrayRef, Int32Array, MapArray, StringArray, StructArray};
+    use arrow::buffer::OffsetBuffer;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::file::properties::WriterProperties;
+    use datafusion::parquet::schema::types::ColumnPath;
+    use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::metrics::MetricValue;
+    use datafusion::prelude::{ParquetReadOptions, SessionConfig};
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use std::path::PathBuf;
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn scan_bloom_counts(plan: &Arc<dyn ExecutionPlan>) -> Result<(bool, usize, usize)> {
+        let (mut found_scan, mut pruned, mut matched) = (false, 0, 0);
+        plan.apply(|node| {
+            if node.downcast_ref::<DataSourceExec>().is_some() {
+                found_scan = true;
+                if let Some(metrics) = node.metrics() {
+                    for m in metrics.iter() {
+                        if let MetricValue::PruningMetrics {
+                            name,
+                            pruning_metrics,
+                        } = m.value()
+                            && name == "row_groups_pruned_bloom_filter"
+                        {
+                            pruned += pruning_metrics.pruned();
+                            matched += pruning_metrics.matched();
+                        }
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok((found_scan, pruned, matched))
+    }
+
+    let ef = Fields::from(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("value", DataType::Utf8, true),
+    ]);
+    let entries_field =
+        Arc::new(Field::new("entries", DataType::Struct(ef.clone()), false));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("m", DataType::Map(Arc::clone(&entries_field), false), true),
+    ]));
+
+    let make_batch = |start: i32, key: &str| {
+        let ids: Vec<i32> = (start..start + 4).collect();
+        let entries = StructArray::new(
+            ef.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![key; 4])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["v"; 4])) as ArrayRef,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            Arc::clone(&entries_field),
+            OffsetBuffer::from_lengths(vec![1; 4]),
+            entries,
+            None,
+            false,
+        );
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(ids)), Arc::new(map)],
+        )
+        .unwrap()
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "df_proto_element_pruning_{}_{}.parquet",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = RemoveOnDrop(path.clone());
+
+    let kp = ColumnPath::new(vec!["m".into(), "entries".into(), "key".into()]);
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4))
+        .set_data_page_row_count_limit(2)
+        .set_write_batch_size(2)
+        .set_column_bloom_filter_enabled(kp.clone(), true)
+        .set_column_bloom_filter_fpp(kp, 0.001)
+        .build();
+    {
+        let file = std::fs::File::create(&path)?;
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
+        writer.write(&make_batch(10, "other"))?;
+        writer.write(&make_batch(20, "k"))?;
+        writer.close()?;
+    }
+
+    let mut cfg = SessionConfig::new();
+    cfg.options_mut().execution.parquet.pushdown_filters = true;
+    cfg.options_mut().execution.parquet.bloom_filter_on_read = true;
+    cfg.options_mut().execution.parquet.enable_page_index = true;
+    let ctx = SessionContext::new_with_config(cfg);
+    ctx.register_parquet("t", path.to_str().unwrap(), ParquetReadOptions::default())
+        .await?;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DefaultPhysicalProtoConverter {};
+
+    for sql in [
+        // Pure-map query (predicate == None, projection excludes `m` at output).
+        "SELECT id FROM t WHERE array_has(map_keys(m), 'k') ORDER BY id",
+        // Mixed scalar + map query (both predicate and element_pruning_predicate set).
+        "SELECT id FROM t WHERE id > 1 AND array_has(map_keys(m), 'k') ORDER BY id",
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let orig_display = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            orig_display.contains("required_element_guarantees=["),
+            "original plan should carry element pruning predicate for `{sql}`:\n{orig_display}"
+        );
+
+        let roundtripped =
+            roundtrip_test_and_return(Arc::clone(&plan), &ctx, &codec, &converter)?;
+
+        let rt_display = displayable(roundtripped.as_ref()).indent(true).to_string();
+        assert!(
+            rt_display.contains("required_element_guarantees=["),
+            "roundtripped plan lost element_pruning_predicate for `{sql}`:\n{rt_display}"
+        );
+
+        let batches = collect(Arc::clone(&roundtripped), ctx.task_ctx()).await?;
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ids, vec![20, 21, 22, 23], "wrong rows for `{sql}`");
+
+        // Verify the deserialized plan actually pruned RG 0 via map Bloom filter.
+        let (found_scan, bloom_pruned, bloom_matched) = scan_bloom_counts(&roundtripped)?;
+        assert!(found_scan, "expected DataSourceExec in roundtripped plan");
+        assert_eq!(
+            (bloom_pruned, bloom_matched),
+            (1, 1),
+            "deserialized plan must prune RG 0 via element Bloom filter for `{sql}`"
+        );
+    }
+
+    Ok(())
+}

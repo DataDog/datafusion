@@ -1275,6 +1275,11 @@ message ParquetScanExecNode {
   PhysicalExprNode predicate = 3;
 
   datafusion_common.TableParquetOptions parquet_options = 4;
+
+  // Optional pruning-only element predicate (e.g. Map predicates via
+  // map_keys/map_values) used exclusively for row-group Bloom pruning.
+  // Encoded in terms of the unprojected table schema.
+  PhysicalExprNode element_pruning_predicate = 5;
 }
 
 message CsvScanExecNode {

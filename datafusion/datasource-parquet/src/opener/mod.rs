@@ -248,6 +248,10 @@ pub(super) struct ParquetMorselizer {
     pub preserve_order: bool,
     /// Optional predicate to apply during the scan
     pub predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Optional pruning-only element predicate used strictly for row-group
+    /// Bloom filter pruning (never for statistics/fully-matched, page index,
+    /// or `RowFilter`).
+    pub element_pruning_predicate: Option<Arc<dyn PhysicalExpr>>,
     /// Table schema, including partition columns.
     pub table_schema: TableSchema,
     /// Optional hint for how large the initial request to read parquet metadata
@@ -440,6 +444,7 @@ struct PreparedParquetOpen {
     output_schema: SchemaRef,
     projection: ProjectionExprs,
     predicate: Option<Arc<dyn PhysicalExpr>>,
+    element_pruning_predicate: Option<Arc<dyn PhysicalExpr>>,
     /// Per-scan virtual-column state, Arc-cloned from [`ParquetMorselizer`] so
     /// each file shares validated fields, precomputed null replacements, and
     /// the logical-with-virtual schema. `None` when no virtual columns were
@@ -479,7 +484,14 @@ struct MetadataLoadedParquetOpen {
 /// specialized for the files specific schema.
 struct FiltersPreparedParquetOpen {
     loaded: MetadataLoadedParquetOpen,
+    /// Pruning predicate built strictly from `prepared.predicate` (used for
+    /// row-group statistics pruning, `identify_fully_matched_row_groups`, and
+    /// regular Bloom filter pruning).
     pruning_predicate: Option<Arc<PruningPredicate>>,
+    /// Optional pruning-only element predicate built strictly from
+    /// `prepared.element_pruning_predicate` (used exclusively for row-group
+    /// Bloom filter pruning).
+    element_pruning_predicate: Option<Arc<PruningPredicate>>,
     page_pruning_predicate: Option<Arc<PagePruningAccessPlanFilter>>,
 }
 
@@ -793,6 +805,10 @@ impl ParquetMorselizer {
 
         let mut projection = self.projection.clone();
         let mut predicate = self.predicate.clone();
+        let mut element_pruning_predicate = self
+            .enable_bloom_filter
+            .then(|| self.element_pruning_predicate.clone())
+            .flatten();
         if !literal_columns.is_empty() {
             projection = projection.try_map_exprs(|expr| {
                 replace_columns_with_literals(Arc::clone(&expr), &literal_columns)
@@ -800,6 +816,18 @@ impl ParquetMorselizer {
             predicate = predicate
                 .map(|p| replace_columns_with_literals(p, &literal_columns))
                 .transpose()?;
+            element_pruning_predicate = element_pruning_predicate.and_then(|p| {
+                match replace_columns_with_literals(p, &literal_columns) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        debug!(
+                            "Ignoring error substituting literal columns in element pruning predicate: {e}"
+                        );
+                        metric_set.predicate_creation_errors.add(1);
+                        None
+                    }
+                }
+            });
         }
 
         // Replace any `input_file_name()` UDFs in the projection with a literal for this file.
@@ -838,6 +866,7 @@ impl ParquetMorselizer {
             output_schema,
             projection,
             predicate,
+            element_pruning_predicate,
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
             pushdown_filters: self.pushdown_filters,
@@ -1002,14 +1031,20 @@ impl MetadataLoadedParquetOpen {
         // Additionally, if any casts were inserted we can move casts from the column to the literal side:
         // `CAST(col AS INT) = 5` can become `col = CAST(5 AS <col type>)`, which can be evaluated statically.
         //
-        // When the schemas are identical and there is no predicate, the
-        // rewriter is a no-op: column indices already match (partition
-        // columns are appended after file columns in the table schema),
-        // types are the same, and there are no missing columns. Skip the
-        // tree walk entirely in that case.
-        let needs_rewrite = prepared.predicate.is_some()
+        // Adapting the predicate and the projection is required whenever a
+        // regular predicate is present or the file schema differs from the
+        // logical schema; an adapter failure on that required path must abort
+        // the scan. When the schemas are identical and there is no predicate,
+        // the rewriter is a no-op for the projection: column indices already
+        // match (partition columns are appended after file columns in the
+        // table schema), types are the same, and there are no missing
+        // columns, so the projection tree walk is skipped entirely. The
+        // element pruning predicate alone never requires a rewrite: if its
+        // adapter cannot be created, the hint is dropped and the scan
+        // continues (fail open) rather than aborting.
+        let needs_adapter = prepared.predicate.is_some()
             || prepared.logical_file_schema != physical_file_schema;
-        if needs_rewrite {
+        if needs_adapter || prepared.element_pruning_predicate.is_some() {
             // When virtual columns are requested, augment the logical and
             // physical schemas passed to the rewriter/simplifier with those
             // fields. The rewriter identity-rewrites references found in both
@@ -1031,28 +1066,76 @@ impl MetadataLoadedParquetOpen {
                         Arc::clone(&physical_file_schema),
                     )
                 };
-            let rewriter = prepared.expr_adapter_factory.create(
+            let rewriter = match prepared.expr_adapter_factory.create(
                 Arc::clone(&logical_for_rewrite),
                 Arc::clone(&physical_for_rewrite),
-            )?;
-            let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
-            prepared.predicate = prepared
-                .predicate
-                .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
-                .transpose()?;
-            prepared.projection = prepared
-                .projection
-                .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
+            ) {
+                Ok(rewriter) => Some(rewriter),
+                Err(e) if !needs_adapter => {
+                    // Only the optional element pruning predicate needed an
+                    // adapter (matching schemas and no regular predicate).
+                    // Fail open: count the error, drop the hint, and leave the
+                    // projection untouched rather than aborting the scan.
+                    debug!(
+                        "Ignoring error creating expression adapter for element pruning predicate: {e}"
+                    );
+                    prepared.metric_set.predicate_creation_errors.add(1);
+                    prepared.element_pruning_predicate = None;
+                    None
+                }
+                // A regular predicate or a schema mismatch requires the
+                // adapter; the scan cannot proceed correctly without it.
+                Err(e) => return Err(e),
+            };
+            if let Some(rewriter) = rewriter {
+                let simplifier = PhysicalExprSimplifier::new(&physical_for_rewrite);
+                if needs_adapter {
+                    prepared.predicate = prepared
+                        .predicate
+                        .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
+                        .transpose()?;
+                    prepared.projection = prepared
+                        .projection
+                        .try_map_exprs(|p| simplifier.simplify(rewriter.rewrite(p)?))?;
+                }
+                prepared.element_pruning_predicate =
+                    prepared.element_pruning_predicate.and_then(|p| {
+                        match rewriter.rewrite(p).and_then(|p| simplifier.simplify(p)) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                debug!(
+                                    "Ignoring error adapting element pruning predicate to file schema: {e}"
+                                );
+                                prepared.metric_set.predicate_creation_errors.add(1);
+                                None
+                            }
+                        }
+                    });
+            }
         }
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
-        // Build predicates for this specific file
+        // Build predicates for this specific file.
+        // `pruning_predicate` sees only `prepared.predicate` so pruning-only
+        // element conjuncts do not prevent `identify_fully_matched_row_groups`
+        // from proving row groups fully matched.
         let pruning_predicate = build_pruning_predicates(
             prepared.predicate.as_ref(),
             &physical_file_schema,
             &prepared.metric_set.predicate_creation_errors,
             prepared.max_in_list_size,
         );
+
+        let element_pruning_predicate = if prepared.enable_bloom_filter {
+            build_pruning_predicates(
+                prepared.element_pruning_predicate.as_ref(),
+                &physical_file_schema,
+                &prepared.metric_set.predicate_creation_errors,
+                prepared.max_in_list_size,
+            )
+        } else {
+            None
+        };
 
         // Only build page pruning predicate if page index is enabled
         let page_pruning_predicate = if prepared.enable_page_index {
@@ -1071,6 +1154,7 @@ impl MetadataLoadedParquetOpen {
                 options,
             },
             pruning_predicate,
+            element_pruning_predicate,
             page_pruning_predicate,
         })
     }
@@ -1097,44 +1181,38 @@ impl FiltersPreparedParquetOpen {
             row_groups.prune_by_range(rg_metadata, range);
         }
 
-        // If there is a predicate that can be evaluated against the metadata
-        if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
-            if prepared.enable_row_group_stats_pruning {
-                row_groups.prune_by_statistics(
-                    &prepared.physical_file_schema,
-                    loaded.reader_metadata.parquet_schema(),
-                    rg_metadata,
-                    predicate,
-                    &prepared.metric_set,
-                );
-            } else {
-                // Update metrics: statistics unavailable, so all row groups are
-                // matched (not pruned)
-                prepared
-                    .metric_set
-                    .row_groups_pruned_statistics
-                    .add_matched(row_groups.remaining_row_group_count());
-            }
-
-            if !prepared.enable_bloom_filter || row_groups.is_empty() {
-                // Update metrics: bloom filter unavailable, so all row groups are
-                // matched (not pruned)
-                prepared
-                    .metric_set
-                    .row_groups_pruned_bloom_filter
-                    .add_matched(row_groups.remaining_row_group_count());
-            }
+        // Statistics pruning uses only `pruning_predicate` (never
+        // `element_pruning_predicate`) so `identify_fully_matched_row_groups`
+        // is unaffected by pruning-only element conjuncts.
+        if let Some(predicate) = self.pruning_predicate.as_deref()
+            && prepared.enable_row_group_stats_pruning
+        {
+            row_groups.prune_by_statistics(
+                &prepared.physical_file_schema,
+                loaded.reader_metadata.parquet_schema(),
+                rg_metadata,
+                predicate,
+                &prepared.metric_set,
+            );
         } else {
-            // Update metrics: no predicate, so all row groups are matched (not pruned)
-            let remaining = row_groups.remaining_row_group_count();
+            // Update metrics: no stats predicate or statistics pruning disabled,
+            // so all row groups are matched (not pruned)
             prepared
                 .metric_set
                 .row_groups_pruned_statistics
-                .add_matched(remaining);
+                .add_matched(row_groups.remaining_row_group_count());
+        }
+
+        if (self.pruning_predicate.is_none() && self.element_pruning_predicate.is_none())
+            || !prepared.enable_bloom_filter
+            || row_groups.is_empty()
+        {
+            // Update metrics: no bloom predicate, bloom filter disabled, or no
+            // surviving row groups, so all remaining row groups are matched
             prepared
                 .metric_set
                 .row_groups_pruned_bloom_filter
-                .add_matched(remaining);
+                .add_matched(row_groups.remaining_row_group_count());
         }
 
         Ok(RowGroupsPrunedParquetOpen {
@@ -1215,16 +1293,38 @@ impl RowGroupsPrunedParquetOpen {
             .num_row_groups();
         let mut row_group_bloom_filters = None;
 
-        if let Some(predicate) =
-            self.prepared.pruning_predicate.as_ref().map(|p| p.as_ref())
+        let bloom_predicates: Vec<&PruningPredicate> = [
+            self.prepared.pruning_predicate.as_deref(),
+            self.prepared.element_pruning_predicate.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        if !bloom_predicates.is_empty()
             && self.prepared.loaded.prepared.enable_bloom_filter
             && !self.row_groups.is_empty()
         {
+            if bloom_predicates
+                .iter()
+                .any(|p| is_constant_false(p.predicate_expr()))
+            {
+                return Ok(BloomFiltersLoadedParquetOpen {
+                    prepared: self,
+                    row_group_bloom_filters: Some(vec![
+                        BloomFilterStatistics::new();
+                        num_row_groups
+                    ]),
+                });
+            }
+
             let parquet_schema = self.prepared.loaded.reader_metadata.parquet_schema();
             let file_metadata = self.prepared.loaded.reader_metadata.metadata();
-            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
-                .literal_columns()
-                .into_iter()
+            let mut seen_literal_cols = HashSet::new();
+            let parquet_columns: Vec<(String, usize, Type, i32)> = bloom_predicates
+                .iter()
+                .flat_map(|p| p.literal_columns())
+                .filter(|col| seen_literal_cols.insert(col.clone()))
                 .filter_map(|column_name| {
                     let (column_idx, _) = parquet_column(
                         parquet_schema,
@@ -1240,10 +1340,12 @@ impl RowGroupsPrunedParquetOpen {
                 })
                 .collect();
 
+            let mut seen_element_targets = HashSet::new();
             let element_columns: Vec<(ElementTarget, usize, ElementLeafEncoding)> =
-                predicate
-                    .element_targets()
-                    .into_iter()
+                bloom_predicates
+                    .iter()
+                    .flat_map(|p| p.element_targets())
+                    .filter(|target| seen_element_targets.insert(target.clone()))
                     .filter_map(|target| {
                         let (column_idx, encoding) = resolve_element_leaf(
                             parquet_schema,
@@ -1262,12 +1364,9 @@ impl RowGroupsPrunedParquetOpen {
                     .collect();
 
             if parquet_columns.is_empty() && element_columns.is_empty() {
-                let row_group_bloom_filters =
-                    is_constant_false(predicate.predicate_expr())
-                        .then(|| vec![BloomFilterStatistics::new(); num_row_groups]);
                 return Ok(BloomFiltersLoadedParquetOpen {
                     prepared: self,
-                    row_group_bloom_filters,
+                    row_group_bloom_filters: None,
                 });
             }
 
@@ -1322,8 +1421,18 @@ impl RowGroupsPrunedParquetOpen {
             }
 
             if !element_columns.is_empty() {
+                let scalar_pruning_predicate = (!parquet_columns.is_empty())
+                    .then_some(self.prepared.pruning_predicate.as_deref())
+                    .flatten();
                 let prepared = &mut self.prepared.loaded.prepared;
                 for idx in self.row_groups.row_group_indexes() {
+                    // Skip reading element SBBFs for row groups already proven
+                    // prunable by the scalar Bloom filters loaded above.
+                    if scalar_pruning_predicate.is_some_and(
+                        |pp| matches!(pp.prune(&loaded_filters[idx]), Ok(v) if !v[0]),
+                    ) {
+                        continue;
+                    }
                     let rg_meta = file_metadata.row_group(idx);
                     for (target, column_idx, encoding) in &element_columns {
                         let col_meta = rg_meta.column(*column_idx);
@@ -1391,19 +1500,21 @@ fn is_constant_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
 impl BloomFiltersLoadedParquetOpen {
     /// Apply bloom filter pruning using already loaded bloom filters.
     fn prune_bloom_filters(mut self) -> RowGroupsPrunedParquetOpen {
-        if let Some(predicate) = self
-            .prepared
-            .prepared
-            .pruning_predicate
-            .as_ref()
-            .map(|p| p.as_ref())
+        let bloom_predicates: Vec<&PruningPredicate> = [
+            self.prepared.prepared.pruning_predicate.as_deref(),
+            self.prepared.prepared.element_pruning_predicate.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !bloom_predicates.is_empty()
             && self.prepared.prepared.loaded.prepared.enable_bloom_filter
             && !self.prepared.row_groups.is_empty()
         {
             let metrics = &self.prepared.prepared.loaded.prepared.metric_set;
             if let Some(row_group_bloom_filters) = &self.row_group_bloom_filters {
-                self.prepared.row_groups.prune_by_bloom_filters(
-                    predicate,
+                self.prepared.row_groups.prune_by_bloom_filters_all(
+                    &bloom_predicates,
                     metrics,
                     row_group_bloom_filters,
                 );
@@ -1428,6 +1539,7 @@ impl RowGroupsPrunedParquetOpen {
         let FiltersPreparedParquetOpen {
             loaded,
             pruning_predicate: _,
+            element_pruning_predicate: _,
             page_pruning_predicate,
         } = prepared;
         let MetadataLoadedParquetOpen {
@@ -1898,6 +2010,7 @@ mod test {
         batch_size: usize,
         limit: Option<usize>,
         predicate: Option<Arc<dyn PhysicalExpr>>,
+        element_pruning_predicate: Option<Arc<dyn PhysicalExpr>>,
         metadata_size_hint: Option<usize>,
         metrics: ExecutionPlanMetricsSet,
         metrics_cardinality: MetricsCardinality,
@@ -2091,6 +2204,7 @@ mod test {
                     options,
                 },
                 pruning_predicate: None,
+                element_pruning_predicate: None,
                 page_pruning_predicate,
             },
             row_groups: RowGroupAccessPlanFilter::new(plan),
@@ -2110,6 +2224,7 @@ mod test {
                 batch_size: 1024,
                 limit: None,
                 predicate: None,
+                element_pruning_predicate: None,
                 metadata_size_hint: None,
                 metrics: ExecutionPlanMetricsSet::new(),
                 metrics_cardinality: MetricsCardinality::Compact,
@@ -2294,6 +2409,7 @@ mod test {
                 limit: self.limit,
                 preserve_order: self.preserve_order,
                 predicate: self.predicate,
+                element_pruning_predicate: self.element_pruning_predicate,
                 table_schema,
                 metadata_size_hint: self.metadata_size_hint,
                 metrics,
@@ -4743,6 +4859,680 @@ mod test {
                     counter_metric_value(&metrics, "pushdown_rows_matched"),
                 ),
                 (0, 0),
+            );
+        }
+
+        fn stats_fully_matched(metrics: &ExecutionPlanMetricsSet) -> usize {
+            metrics
+                .clone_inner()
+                .iter()
+                .filter_map(|m| match m.value() {
+                    MetricValue::PruningMetrics {
+                        name,
+                        pruning_metrics,
+                    } if name == "row_groups_pruned_statistics" => {
+                        Some(pruning_metrics.fully_matched())
+                    }
+                    _ => None,
+                })
+                .sum()
+        }
+
+        const MAP_KEY_PATH: &[&str] = &["m", "entries", "key"];
+
+        fn id_map_schema() -> (Fields, Arc<Field>, SchemaRef) {
+            let ef = Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Utf8, true),
+            ]);
+            let entries_field =
+                Arc::new(Field::new("entries", DataType::Struct(ef.clone()), false));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("m", DataType::Map(Arc::clone(&entries_field), false), true),
+            ]));
+            (ef, entries_field, schema)
+        }
+
+        fn id_map_array(
+            ef: &Fields,
+            entries_field: &Arc<Field>,
+            len: usize,
+            key: &str,
+        ) -> ArrayRef {
+            let entries = StructArray::new(
+                ef.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec![key; len])) as ArrayRef,
+                    Arc::new(StringArray::from(vec!["v"; len])) as ArrayRef,
+                ],
+                None,
+            );
+            Arc::new(MapArray::new(
+                Arc::clone(entries_field),
+                OffsetBuffer::from_lengths(vec![1; len]),
+                entries,
+                None,
+                false,
+            ))
+        }
+
+        fn id_map_batch(
+            schema: &SchemaRef,
+            ef: &Fields,
+            entries_field: &Arc<Field>,
+            ids: &[i32],
+            key: &str,
+        ) -> RecordBatch {
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int32Array::from(ids.to_vec())),
+                    id_map_array(ef, entries_field, ids.len(), key),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn map_has_key(schema: &Schema, key: &str) -> Arc<dyn PhysicalExpr> {
+            logical2physical(&array_has(map_keys(col("m")), lit(key)), schema)
+        }
+
+        fn bloom_writer_builder(
+            rg_rows: usize,
+            bloom_cols: &[&[&str]],
+        ) -> parquet::file::properties::WriterPropertiesBuilder {
+            let mut builder =
+                WriterProperties::builder().set_max_row_group_row_count(Some(rg_rows));
+            for parts in bloom_cols {
+                let path =
+                    ColumnPath::new(parts.iter().map(|s| (*s).to_string()).collect());
+                builder = builder
+                    .set_column_bloom_filter_enabled(path.clone(), true)
+                    .set_column_bloom_filter_fpp(path, 0.001);
+            }
+            builder
+        }
+
+        async fn write_partitioned(
+            store: &Arc<dyn ObjectStore>,
+            path: &str,
+            batches: Vec<RecordBatch>,
+            props: Option<WriterProperties>,
+        ) -> PartitionedFile {
+            let sz = write_parquet_batches(Arc::clone(store), path, batches, props).await;
+            PartitionedFile::new(path, u64::try_from(sz).unwrap())
+        }
+
+        fn pushdown_cfg() -> ConfigOptions {
+            let mut cfg = ConfigOptions::default();
+            cfg.execution.parquet.pushdown_filters = true;
+            cfg
+        }
+
+        async fn scan_rows(morsel: &dyn Morselizer, file: PartitionedFile) -> usize {
+            let mut stream = open_file(morsel, file).await.unwrap();
+            let mut rows = 0;
+            while let Some(batch) = stream.next().await {
+                rows += batch.expect("scan stream must not error").num_rows();
+            }
+            rows
+        }
+
+        #[tokio::test]
+        async fn mixed_scalar_and_map_predicate_preserves_fully_matched_and_skips_page_index()
+         {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+
+            // 2 row groups of 10 rows each, all with id > 1 (non-null):
+            // RG 0 has ids 10..20 and map key "other"; RG 1 has ids 20..30 and map key "k".
+            let ids0: Vec<i32> = (10..20).collect();
+            let ids1: Vec<i32> = (20..30).collect();
+            let batches = vec![
+                id_map_batch(&schema, &ef, &entries_field, &ids0, "other"),
+                id_map_batch(&schema, &ef, &entries_field, &ids1, "k"),
+            ];
+
+            for with_bloom in [false, true] {
+                let bloom_cols: &[&[&str]] =
+                    if with_bloom { &[MAP_KEY_PATH] } else { &[] };
+                let props = bloom_writer_builder(10, bloom_cols)
+                    .set_data_page_row_count_limit(2)
+                    .set_write_batch_size(2)
+                    .build();
+                let path = if with_bloom {
+                    "mixed_scalar_map_with_bloom.parquet"
+                } else {
+                    "mixed_scalar_map_no_bloom.parquet"
+                };
+                let file =
+                    write_partitioned(&store, path, batches.clone(), Some(props)).await;
+
+                let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                    .with_pushdown_filters(true)
+                    .with_enable_page_index(true)
+                    .with_bloom_filter_on_read(true);
+                let filters = vec![
+                    logical2physical(&col("id").gt(lit(1i32)), schema.as_ref()),
+                    map_has_key(schema.as_ref(), "k"),
+                ];
+                let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+                assert!(matches!(
+                    prop.filters.as_slice(),
+                    [PushedDown::Yes, PushedDown::No]
+                ));
+
+                let updated = prop.updated_node.unwrap();
+                let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+                let metrics = pq_src.metrics().clone();
+                let morsel = pq_src
+                    .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                    .unwrap();
+                let rows = scan_rows(morsel.as_ref(), file).await;
+
+                assert_eq!(
+                    stats_fully_matched(&metrics),
+                    2,
+                    "both RGs have min(id) > 1 (with_bloom={with_bloom})"
+                );
+                assert_eq!(
+                    counter_metric_value(&metrics, "page_index_load_skipped"),
+                    1,
+                    "page index load must be skipped when all RGs are fully matched (with_bloom={with_bloom})"
+                );
+                if with_bloom {
+                    assert_eq!(rows, 10);
+                    assert_eq!(bloom_metrics(&metrics), vec![(1, 1)]);
+                } else {
+                    assert_eq!(rows, 20);
+                    assert_eq!(bloom_metrics(&metrics), vec![(0, 2)]);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn mixed_scalar_and_list_predicate_not_marked_fully_matched_when_pushed_down()
+         {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let item = Arc::new(Field::new("item", DataType::Utf8, true));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("tags", DataType::List(Arc::clone(&item)), true),
+            ]));
+            // Single row group: all ids > 1 (non-null), half match tags=['x'], half tags=['y'].
+            let ids: Vec<i32> = (10..20).collect();
+            let values: Vec<&str> = (0..10)
+                .map(|i| if i % 2 == 0 { "x" } else { "y" })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(ListArray::new(
+                        Arc::clone(&item),
+                        OffsetBuffer::from_lengths(vec![1; 10]),
+                        Arc::new(StringArray::from(values)),
+                        None,
+                    )),
+                ],
+            )
+            .unwrap();
+            let props = bloom_writer_builder(10, &[])
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let file = write_partitioned(
+                &store,
+                "mixed_scalar_list_soundness.parquet",
+                vec![batch],
+                Some(props),
+            )
+            .await;
+
+            let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_enable_page_index(true)
+                .with_bloom_filter_on_read(true);
+            let filters = vec![
+                logical2physical(&col("id").gt(lit(1i32)), schema.as_ref()),
+                logical2physical(&array_has(col("tags"), lit("x")), schema.as_ref()),
+            ];
+            let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+            assert!(matches!(
+                prop.filters.as_slice(),
+                [PushedDown::Yes, PushedDown::Yes]
+            ));
+
+            let updated = prop.updated_node.unwrap();
+            let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+            assert!(pq_src.element_pruning_predicate.is_none());
+            let metrics = pq_src.metrics().clone();
+            let morsel = pq_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows = scan_rows(morsel.as_ref(), file).await;
+            assert_eq!(
+                stats_fully_matched(&metrics),
+                0,
+                "PushedDown::Yes list predicate must prevent fully_matched"
+            );
+            assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 0);
+            assert_eq!(
+                rows, 5,
+                "RowFilter must still filter array_has(tags, 'x') accurately"
+            );
+        }
+
+        #[tokio::test]
+        async fn element_pruning_predicate_adapts_to_reordered_and_missing_file_columns()
+        {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            // Logical table schema: (id, m)
+            let (ef, entries_field, table_file_schema) = id_map_schema();
+
+            // 1. Reordered physical file schema: (m, id)
+            let reordered_schema = Arc::new(Schema::new(vec![
+                Field::new("m", DataType::Map(Arc::clone(&entries_field), false), true),
+                Field::new("id", DataType::Int32, false),
+            ]));
+            let make_reordered = |ids: Vec<i32>, key: &str| {
+                RecordBatch::try_new(
+                    Arc::clone(&reordered_schema),
+                    vec![
+                        id_map_array(&ef, &entries_field, ids.len(), key),
+                        Arc::new(Int32Array::from(ids)),
+                    ],
+                )
+                .unwrap()
+            };
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH])
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let reordered_file = write_partitioned(
+                &store,
+                "reordered_map.parquet",
+                vec![
+                    make_reordered((10..14).collect(), "other"),
+                    make_reordered((20..24).collect(), "k"),
+                ],
+                Some(props),
+            )
+            .await;
+
+            // 2. Physical file schema missing `m`: (id)
+            let missing_schema =
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let missing_batch = RecordBatch::try_new(
+                Arc::clone(&missing_schema),
+                vec![Arc::new(Int32Array::from(vec![10, 11, 12]))],
+            )
+            .unwrap();
+            let missing_file = write_partitioned(
+                &store,
+                "missing_map.parquet",
+                vec![missing_batch],
+                None,
+            )
+            .await;
+
+            let src =
+                ParquetSource::new(TableSchema::from(Arc::clone(&table_file_schema)))
+                    .with_pushdown_filters(true)
+                    .with_enable_page_index(true)
+                    .with_bloom_filter_on_read(true);
+            let filters = vec![
+                logical2physical(&col("id").gt(lit(1i32)), table_file_schema.as_ref()),
+                map_has_key(table_file_schema.as_ref(), "k"),
+            ];
+            let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+            let updated = prop.updated_node.unwrap();
+            let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+
+            // Reordered file: RG 0 pruned by map key SBBF, both RGs fully matched on id > 1,
+            // PageIndex skipped.
+            let metrics = pq_src.metrics().clone();
+            let morsel = pq_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows = scan_rows(morsel.as_ref(), reordered_file).await;
+            assert_eq!(rows, 4);
+            assert_eq!(bloom_metrics(&metrics), vec![(1, 1)]);
+            assert_eq!(stats_fully_matched(&metrics), 2);
+            assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
+
+            // File missing `m`: must not error or panic.
+            let missing_rows = scan_rows(morsel.as_ref(), missing_file).await;
+            // All rows in missing-m file have m=NULL; either pruned to 0 by simplified
+            // constant false/null or passed through for parent FilterExec (<= 3).
+            assert!(missing_rows <= 3);
+        }
+
+        #[tokio::test]
+        async fn with_predicate_clears_element_pruning_predicate() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+
+            // RG 0 has ids 10..14 and map key "other"; RG 1 has ids 20..24 and map key "k".
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH]).build();
+            let file = write_partitioned(
+                &store,
+                "with_predicate_clears_element_pruning.parquet",
+                vec![
+                    id_map_batch(
+                        &schema,
+                        &ef,
+                        &entries_field,
+                        &[10, 11, 12, 13],
+                        "other",
+                    ),
+                    id_map_batch(&schema, &ef, &entries_field, &[20, 21, 22, 23], "k"),
+                ],
+                Some(props),
+            )
+            .await;
+
+            // Build a fresh map-hinted source each time so the two scans have
+            // independent metrics sets.
+            let hinted_source = || {
+                let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                    .with_pushdown_filters(true)
+                    .with_bloom_filter_on_read(true);
+                let prop = src
+                    .try_pushdown_filters(
+                        vec![map_has_key(schema.as_ref(), "k")],
+                        &pushdown_cfg(),
+                    )
+                    .unwrap();
+                prop.updated_node
+                    .unwrap()
+                    .downcast_ref::<ParquetSource>()
+                    .unwrap()
+                    .clone()
+            };
+
+            // Step 1: confirm the map predicate initially prunes RG 0 (leaving 4 rows).
+            let map_src = hinted_source();
+            assert!(map_src.element_pruning_predicate.is_some());
+            let morsel_before = map_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows_before = scan_rows(morsel_before.as_ref(), file.clone()).await;
+            assert_eq!(rows_before, 4);
+
+            // Step 2: replace the scan predicate via with_predicate(id > 1).
+            // The stale element_pruning_predicate must be cleared so RG 0 is NOT dropped.
+            let with_new_pred = hinted_source().with_predicate(logical2physical(
+                &col("id").gt(lit(1i32)),
+                schema.as_ref(),
+            ));
+            assert!(
+                with_new_pred.element_pruning_predicate.is_none(),
+                "with_predicate must clear any stale element_pruning_predicate"
+            );
+
+            let metrics = with_new_pred.metrics().clone();
+            let morsel_after = with_new_pred
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows_after = scan_rows(morsel_after.as_ref(), file).await;
+            assert_eq!(
+                rows_after, 8,
+                "RG 0 missing 'k' must not be dropped after with_predicate(id > 1)"
+            );
+            assert_eq!(bloom_metrics(&metrics), vec![(0, 2)]);
+        }
+
+        #[tokio::test]
+        async fn virtual_column_predicate_with_element_pruning_does_not_panic() {
+            use datafusion_datasource::TableSchemaBuilder;
+            use parquet::arrow::RowNumber;
+
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, file_schema) = id_map_schema();
+            let rn_field = Arc::new(
+                Field::new("row_number", DataType::Int64, false)
+                    .with_extension_type(RowNumber),
+            );
+            let table_schema = TableSchemaBuilder::new(Arc::clone(&file_schema))
+                .with_virtual_columns(vec![Arc::clone(&rn_field)])
+                .build();
+            let full_schema = Arc::clone(table_schema.table_schema());
+
+            // Both row groups span id 10..30 so statistics cannot prune id = 10 or id = 20;
+            // RG 0 has ids [10, 10, 20, 30] and map key "other";
+            // RG 1 has ids [10, 20, 20, 30] and map key "k".
+            let props = bloom_writer_builder(4, &[&["id"], MAP_KEY_PATH]).build();
+            let file = write_partitioned(
+                &store,
+                "virtual_col_with_element_pruning.parquet",
+                vec![
+                    id_map_batch(
+                        &file_schema,
+                        &ef,
+                        &entries_field,
+                        &[10, 10, 20, 30],
+                        "other",
+                    ),
+                    id_map_batch(
+                        &file_schema,
+                        &ef,
+                        &entries_field,
+                        &[10, 20, 20, 30],
+                        "k",
+                    ),
+                ],
+                Some(props),
+            )
+            .await;
+
+            // Regular predicate includes a literal guarantee (id = 10) AND a virtual column
+            // (row_number > 2), with pushdown_filters = false, plus a pruning-only map conjunct.
+            let regular_pred = logical2physical(
+                &col("id")
+                    .eq(lit(10i32))
+                    .and(col("row_number").gt(lit(2i64))),
+                full_schema.as_ref(),
+            );
+            let map_filter = map_has_key(full_schema.as_ref(), "k");
+
+            let src = ParquetSource::new(table_schema)
+                .with_pushdown_filters(false)
+                .with_bloom_filter_on_read(true)
+                .with_predicate(regular_pred);
+
+            let prop = src
+                .try_pushdown_filters(vec![map_filter], &ConfigOptions::default())
+                .unwrap();
+            let updated = prop.updated_node.unwrap();
+            let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+            assert!(pq_src.predicate.is_some());
+            assert!(pq_src.element_pruning_predicate.is_some());
+
+            // Must NOT panic in debug builds when preparing/evaluating Bloom filters!
+            let metrics = pq_src.metrics().clone();
+            let morsel = pq_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows = scan_rows(morsel.as_ref(), file).await;
+            // RG 0 is pruned by the map key Bloom filter; RG 1 survives (4 rows emitted
+            // before residual FilterExec since pushdown_filters = false).
+            assert_eq!(rows, 4);
+            assert_eq!(bloom_metrics(&metrics), vec![(1, 1)]);
+        }
+
+        #[tokio::test]
+        async fn element_pruning_predicate_adaptation_error_fails_open() {
+            use datafusion_physical_expr_adapter::{
+                DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+                PhysicalExprAdapterFactory,
+            };
+
+            #[derive(Debug)]
+            struct FailMapAdapter {
+                inner: Arc<dyn PhysicalExprAdapter>,
+            }
+
+            impl PhysicalExprAdapter for FailMapAdapter {
+                fn rewrite(
+                    &self,
+                    expr: Arc<dyn PhysicalExpr>,
+                ) -> Result<Arc<dyn PhysicalExpr>> {
+                    if format!("{expr}").contains("map_keys") {
+                        return internal_err!("simulated map element adaptation failure");
+                    }
+                    self.inner.rewrite(expr)
+                }
+            }
+
+            #[derive(Debug)]
+            struct FailMapAdapterFactory;
+
+            impl PhysicalExprAdapterFactory for FailMapAdapterFactory {
+                fn create(
+                    &self,
+                    logical_file_schema: SchemaRef,
+                    physical_file_schema: SchemaRef,
+                ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+                    let inner = DefaultPhysicalExprAdapterFactory
+                        .create(logical_file_schema, physical_file_schema)?;
+                    Ok(Arc::new(FailMapAdapter { inner }))
+                }
+            }
+
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH])
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let file = write_partitioned(
+                &store,
+                "element_adaptation_fail_open.parquet",
+                vec![
+                    id_map_batch(
+                        &schema,
+                        &ef,
+                        &entries_field,
+                        &[10, 11, 12, 13],
+                        "other",
+                    ),
+                    id_map_batch(&schema, &ef, &entries_field, &[20, 21, 22, 23], "k"),
+                ],
+                Some(props),
+            )
+            .await;
+
+            let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_enable_page_index(true)
+                .with_bloom_filter_on_read(true);
+            let filters = vec![
+                logical2physical(&col("id").gt(lit(1i32)), schema.as_ref()),
+                map_has_key(schema.as_ref(), "k"),
+            ];
+            let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+            let updated = prop.updated_node.unwrap();
+            let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+
+            let metrics = pq_src.metrics().clone();
+            let args = FileSourceArgs::new(Arc::clone(&store), 1024)
+                .with_expr_adapter_factory(Some(Arc::new(FailMapAdapterFactory)));
+            let morsel = pq_src.create_morselizer(&args, 0).unwrap();
+            let rows = scan_rows(morsel.as_ref(), file).await;
+
+            // Adaptation failure on optional element_pruning_predicate must fail open:
+            // scan succeeds, regular predicate still runs, element pruning is skipped.
+            assert_eq!(rows, 8);
+            assert_eq!(stats_fully_matched(&metrics), 2);
+            assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
+            assert!(
+                counter_metric_value(&metrics, "num_predicate_creation_errors") >= 1,
+                "expected num_predicate_creation_errors to record adaptation failure"
+            );
+            assert_eq!(bloom_metrics(&metrics), vec![(0, 2)]);
+        }
+
+        /// Regression test: a pure-map predicate (no regular predicate, matching
+        /// file/logical schemas) must fail open when the expression adapter
+        /// factory itself errors. The scan must still succeed and emit both row
+        /// groups rather than aborting, and the failure must be counted.
+        #[tokio::test]
+        async fn element_only_adapter_factory_error_fails_open() {
+            use datafusion_physical_expr_adapter::{
+                PhysicalExprAdapter, PhysicalExprAdapterFactory,
+            };
+
+            #[derive(Debug)]
+            struct FailingAdapterFactory;
+
+            impl PhysicalExprAdapterFactory for FailingAdapterFactory {
+                fn create(
+                    &self,
+                    _logical_file_schema: SchemaRef,
+                    _physical_file_schema: SchemaRef,
+                ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+                    internal_err!("simulated expression adapter factory failure")
+                }
+            }
+
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+
+            // RG 0 has ids 10..14 and map key "other"; RG 1 has ids 20..24 and map key "k".
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH]).build();
+            let file = write_partitioned(
+                &store,
+                "element_only_adapter_factory_fail_open.parquet",
+                vec![
+                    id_map_batch(
+                        &schema,
+                        &ef,
+                        &entries_field,
+                        &[10, 11, 12, 13],
+                        "other",
+                    ),
+                    id_map_batch(&schema, &ef, &entries_field, &[20, 21, 22, 23], "k"),
+                ],
+                Some(props),
+            )
+            .await;
+
+            // Pure-map pushdown: the map conjunct is not pushable into a
+            // RowFilter, so it becomes an element pruning predicate only and
+            // the regular predicate stays None. The file schema matches the
+            // logical schema exactly.
+            let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_bloom_filter_on_read(true);
+            let prop = src
+                .try_pushdown_filters(
+                    vec![map_has_key(schema.as_ref(), "k")],
+                    &pushdown_cfg(),
+                )
+                .unwrap();
+            let updated = prop.updated_node.unwrap();
+            let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+            assert!(pq_src.predicate.is_none());
+            assert!(pq_src.element_pruning_predicate.is_some());
+
+            // The factory itself fails: only the optional element hint needed
+            // an adapter, so the scan must fail open instead of erroring.
+            let metrics = pq_src.metrics().clone();
+            let args = FileSourceArgs::new(Arc::clone(&store), 1024)
+                .with_expr_adapter_factory(Some(Arc::new(FailingAdapterFactory)));
+            let morsel = pq_src.create_morselizer(&args, 0).unwrap();
+            let rows = scan_rows(morsel.as_ref(), file).await;
+
+            // Scan succeeds with the hint dropped: both row groups are emitted
+            // (all 8 rows; the parent FilterExec still applies the map
+            // predicate) and no Bloom pruning happens.
+            assert_eq!(rows, 8);
+            assert_eq!(bloom_metrics(&metrics), vec![(0, 2)]);
+            assert!(
+                counter_metric_value(&metrics, "num_predicate_creation_errors") >= 1,
+                "expected num_predicate_creation_errors to record the factory failure"
             );
         }
     }

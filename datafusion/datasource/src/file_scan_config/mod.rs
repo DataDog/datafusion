@@ -1276,7 +1276,7 @@ impl FileScanConfig {
     /// we can't guarantee the statistics are exact because we don't know how many
     /// rows will be filtered out.
     pub fn statistics(&self) -> Statistics {
-        let filter_may_change_row_count = self.file_source.filter().is_some()
+        let filter_may_change_row_count = self.file_source.can_prune_rows()
             && self.statistics.num_rows != Precision::Exact(0);
         if filter_may_change_row_count {
             self.statistics.clone().to_inexact()

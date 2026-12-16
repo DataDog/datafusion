@@ -1960,6 +1960,11 @@ pub struct ParquetScanExecNode {
     pub parquet_options: ::core::option::Option<
         super::datafusion_common::TableParquetOptions,
     >,
+    /// Optional pruning-only element predicate (e.g. Map predicates via
+    /// map_keys/map_values) used exclusively for row-group Bloom pruning.
+    /// Encoded in terms of the unprojected table schema.
+    #[prost(message, optional, tag = "5")]
+    pub element_pruning_predicate: ::core::option::Option<PhysicalExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CsvScanExecNode {
