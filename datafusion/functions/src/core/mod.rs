@@ -33,11 +33,13 @@ pub mod nullif;
 pub mod nvl;
 pub mod nvl2;
 pub mod planner;
+pub mod sbbf_might_contain;
 pub mod r#struct;
 pub mod union_extract;
 pub mod version;
 
 // create UDFs
+make_udf_function!(sbbf_might_contain::SbbfMightContainFunc, sbbf_might_contain);
 make_udf_function!(arrow_cast::ArrowCastFunc, arrow_cast);
 make_udf_function!(nullif::NullIfFunc, nullif);
 make_udf_function!(nvl::NVLFunc, nvl);
@@ -56,6 +58,10 @@ pub mod expr_fn {
     use datafusion_expr::{Expr, Literal};
 
     export_functions!((
+        sbbf_might_contain,
+        "Tests a signed BIGINT against a complete Spark 4.1 JVM BloomFilter V2 blob.",
+        filter key
+    ),(
         nullif,
         "Returns NULL if value1 equals value2; otherwise it returns value1. This can be used to perform the inverse operation of the COALESCE expression",
         arg1 arg2
@@ -111,6 +117,7 @@ pub mod expr_fn {
 /// Returns all DataFusion functions defined in this package
 pub fn functions() -> Vec<Arc<ScalarUDF>> {
     vec![
+        sbbf_might_contain(),
         nullif(),
         arrow_cast(),
         nvl(),

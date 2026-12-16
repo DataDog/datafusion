@@ -4378,6 +4378,7 @@ union_extract(union, field_name)
 - [arrow_cast](#arrow_cast)
 - [arrow_typeof](#arrow_typeof)
 - [get_field](#get_field)
+- [sbbf_might_contain](#sbbf_might_contain)
 - [version](#version)
 
 ### `arrow_cast`
@@ -4472,6 +4473,38 @@ get_field(expression1, expression2)
 | fusion                |
 | arrow                 |
 +-----------------------+
+```
+
+### `sbbf_might_contain`
+
+Tests a signed BIGINT against a complete Spark 4.1 JVM BloomFilter version 2 blob. Returns false when definitely absent and true when possibly present (false positives are possible).
+
+Despite its name, this function does not accept Parquet split-block Bloom filters or Spark V1. The blob contains four big-endian i32 fields (version 2, positive hash count, seed, positive word count), followed by exactly word count big-endian 64-bit words.
+
+NULL inputs return NULL. Malformed non-null blobs and unsupported versions are errors, even when the key is NULL. Supports Binary, LargeBinary and BinaryView, including values extracted from MAP<STRING, BINARY> with `filters['key']`; a missing map key returns NULL.
+
+Producers must insert the same signed BIGINT normalization used for probes. For string identifiers, compute and persist Spark SQL `xxhash64(identifier)` as a BIGINT alongside the data, build the Spark filter from that BIGINT column, and probe with the persisted value. Apply the same string normalization before hashing on all producer paths, and handle source NULLs before hashing according to the application's policy.
+
+DataFusion 45 provides `md5`, `sha256` and `digest` when crypto expressions are enabled, but no Spark-compatible `xxhash64` SQL builtin; their outputs are not interchangeable with Spark `xxhash64`. A filter built directly with Spark `putString` cannot be probed as a BIGINT.
+
+```sql
+sbbf_might_contain(filter, key)
+```
+
+#### Arguments
+
+- **filter**: One complete Spark 4.1 JVM BloomFilter V2 binary blob, from BloomFilter.writeTo or bloom_filter_agg.
+- **key**: Signed BIGINT, normalized exactly as the keys inserted by the producer.
+
+#### Example
+
+```sql
+> select sbbf_might_contain(decode('000000020000000100000000000000010000000000000000', 'hex'), 42::BIGINT) as present;
++---------+
+| present |
++---------+
+| false   |
++---------+
 ```
 
 ### `version`
