@@ -603,12 +603,12 @@ FROM (VALUES
     (1, MAP { MAP {1:'a', 2:'b'}: 200 })
 ) AS inputs(id, m);
 
-query IBI
-SELECT id, m IS NULL, m[MAP {1:'a', 2:'b'}]
+query IBII
+SELECT id, m IS NULL, m[MAP {1:'a', 2:'b'}], map_extract(m, MAP {1:'a', 2:'b'})[1]
 FROM null_map_lookup ORDER BY id;
 ----
-0 false 100
-1 true NULL
+0 false 100 100
+1 true NULL NULL
 
 statement ok
 DROP TABLE null_map_lookup;

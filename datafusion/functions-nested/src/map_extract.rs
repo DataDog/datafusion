@@ -161,16 +161,17 @@ fn general_map_extract_inner(
     for (row_index, offset_window) in map_array.value_offsets().windows(2).enumerate() {
         let start = offset_window[0] as usize;
         let end = offset_window[1] as usize;
-        let len = end - start;
 
-        let query_key = query_keys_array.slice(row_index, 1);
-
-        let value_index =
-            (0..len).find(|&i| keys.slice(start + i, 1).as_ref() == query_key.as_ref());
+        let value_index = if map_array.is_valid(row_index) {
+            let query_key = query_keys_array.slice(row_index, 1);
+            (start..end).find(|&i| keys.slice(i, 1).as_ref() == query_key.as_ref())
+        } else {
+            None
+        };
 
         match value_index {
             Some(index) => {
-                mutable.try_extend(0, start + index, start + index + 1)?;
+                mutable.try_extend(0, index, index + 1)?;
             }
             None => {
                 mutable.try_extend_nulls(1)?;
