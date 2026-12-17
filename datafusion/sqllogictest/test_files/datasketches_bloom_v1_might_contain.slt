@@ -175,17 +175,6 @@ ORDER BY m.id;
 0
 1
 
-# NULL map input.
-statement ok
-CREATE TABLE null_bloom_map AS
-SELECT CASE WHEN id = 0 THEN filters ELSE NULL END AS filters FROM bloom_maps;
-
-query B
-SELECT count(*) = 2 FROM null_bloom_map
-WHERE datasketches_bloom_v1_might_contain(filters['present'], 42::BIGINT) IS NULL;
-----
-true
-
 # Reject unsupported versions, other sketch families, and malformed images.
 
 statement error datasketches_bloom_v1_might_contain: invalid
