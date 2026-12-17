@@ -5756,10 +5756,10 @@ union_tag(union_expression)
 - [arrow_try_cast](#arrow_try_cast)
 - [arrow_typeof](#arrow_typeof)
 - [cast_to_type](#cast_to_type)
+- [datasketches_bloom_v1_might_contain](#datasketches_bloom_v1_might_contain)
 - [file_row_index](#file_row_index)
 - [get_field](#get_field)
 - [input_file_name](#input_file_name)
-- [sbbf_might_contain](#sbbf_might_contain)
 - [try_cast_to_type](#try_cast_to_type)
 - [version](#version)
 - [with_metadata](#with_metadata)
@@ -5942,6 +5942,34 @@ cast_to_type(expression, reference)
 +-----+
 ```
 
+### `datasketches_bloom_v1_might_contain`
+
+Tests a signed BIGINT against a serialized [Apache DataSketches Bloom filter](https://docs.rs/datasketches/latest/datasketches/bloom/index.html) with serialization version 1. Returns false when definitely absent and true when possibly present.
+
+Insert signed 64-bit keys using the native long or i64 update API. Store the serialized bytes directly in a binary column, for example with Java's `BloomFilter.toByteArray()` or Rust's `BloomFilter::serialize()`.
+
+NULL inputs return NULL. Invalid non-NULL filters return an error even when the key is NULL. The filter can be Binary, LargeBinary, or BinaryView, including values read from a MAP<STRING, BINARY> column.
+
+```sql
+datasketches_bloom_v1_might_contain(filter, key)
+```
+
+#### Arguments
+
+- **filter**: A serialized Apache DataSketches Bloom filter v1.
+- **key**: The signed BIGINT to probe, inserted as a signed 64-bit integer by the producer.
+
+#### Example
+
+```sql
+> select datasketches_bloom_v1_might_contain(decode('030115040600000029230000000000000400000000000000', 'hex'), 42::BIGINT) as present;
++---------+
+| present |
++---------+
+| false   |
++---------+
+```
+
 ### `file_row_index`
 
 Returns the zero-based row offset within the source file
@@ -6033,38 +6061,6 @@ input_file_name()
 
 ```sql
 SELECT input_file_name() FROM t;
-```
-
-### `sbbf_might_contain`
-
-Tests a signed BIGINT against a complete Spark 4.1 JVM BloomFilter version 2 blob. Returns false when definitely absent and true when possibly present (false positives are possible).
-
-Despite its name, this function does not accept Parquet split-block Bloom filters or Spark V1. The blob contains four big-endian i32 fields (version 2, positive hash count, seed, positive word count), followed by exactly word count big-endian 64-bit words. Spark's public producer cannot emit more hashes than stored bits; such counts are rejected.
-
-NULL inputs return NULL. Malformed non-null blobs and unsupported versions are errors, even when the key is NULL. Supports Binary, LargeBinary and BinaryView, including values extracted from MAP<STRING, BINARY> with `filters['key']`; a missing map key returns NULL.
-
-Producers must insert the same signed BIGINT normalization used for probes. For string identifiers, compute and persist Spark SQL `xxhash64(identifier)` as a BIGINT alongside the data, build the Spark filter from that BIGINT column, and probe with the persisted value. Apply the same string normalization before hashing on all producer paths, and handle source NULLs before hashing according to the application's policy.
-
-A filter built directly with Spark `putString` cannot be probed as a BIGINT.
-
-```sql
-sbbf_might_contain(filter, key)
-```
-
-#### Arguments
-
-- **filter**: One complete Spark 4.1 JVM BloomFilter V2 binary blob, from BloomFilter.writeTo or bloom_filter_agg.
-- **key**: Signed BIGINT, normalized exactly as the keys inserted by the producer.
-
-#### Example
-
-```sql
-> select sbbf_might_contain(decode('000000020000000100000000000000010000000000000000', 'hex'), 42::BIGINT) as present;
-+---------+
-| present |
-+---------+
-| false   |
-+---------+
 ```
 
 ### `try_cast_to_type`

@@ -27,6 +27,8 @@ pub mod arrow_try_cast;
 pub mod arrowtypeof;
 pub mod cast_to_type;
 pub mod coalesce;
+#[cfg(target_endian = "little")]
+pub mod datasketches_bloom_v1_might_contain;
 pub mod expr_ext;
 pub mod file_row_index;
 pub mod getfield;
@@ -40,7 +42,6 @@ pub mod nvl;
 pub mod nvl2;
 pub mod overlay;
 pub mod planner;
-pub mod sbbf_might_contain;
 pub mod r#struct;
 pub mod try_cast_to_type;
 pub mod union_extract;
@@ -64,7 +65,11 @@ make_udf_function!(getfield::GetFieldFunc, get_field);
 make_udf_function!(coalesce::CoalesceFunc, coalesce);
 make_udf_function!(greatest::GreatestFunc, greatest);
 make_udf_function!(least::LeastFunc, least);
-make_udf_function!(sbbf_might_contain::SbbfMightContainFunc, sbbf_might_contain);
+#[cfg(target_endian = "little")]
+make_udf_function!(
+    datasketches_bloom_v1_might_contain::DatasketchesBloomV1MightContainFunc,
+    datasketches_bloom_v1_might_contain
+);
 make_udf_function!(union_extract::UnionExtractFun, union_extract);
 make_udf_function!(union_tag::UnionTagFunc, union_tag);
 make_udf_function!(version::VersionFunc, version);
@@ -75,16 +80,15 @@ make_udf_function!(file_row_index::FileRowIndexFunc, file_row_index);
 make_udf_function!(input_file_name::InputFileNameFunc, input_file_name);
 
 pub mod expr_fn {
+    #[cfg(target_endian = "little")]
+    crate::export_functions!(single datasketches_bloom_v1_might_contain, "Tests a BIGINT against an Apache DataSketches Bloom filter v1", filter key);
+
     use datafusion_expr::{Expr, Literal};
 
     export_functions!((
         nullif,
         "Returns NULL if value1 equals value2; otherwise it returns value1. This can be used to perform the inverse operation of the COALESCE expression",
         arg1 arg2
-    ),(
-        sbbf_might_contain,
-        "Tests a signed BIGINT against a Spark 4.1 V2 Bloom filter",
-        filter key
     ),(
         arrow_cast,
         "Casts a value to a specific Arrow data type",
@@ -210,7 +214,8 @@ pub fn functions() -> Vec<Arc<ScalarUDF>> {
         coalesce(),
         greatest(),
         least(),
-        sbbf_might_contain(),
+        #[cfg(target_endian = "little")]
+        datasketches_bloom_v1_might_contain(),
         union_extract(),
         union_tag(),
         version(),

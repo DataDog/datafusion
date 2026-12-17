@@ -2254,6 +2254,7 @@ dependencies = [
  "datafusion-expr-common",
  "datafusion-macros",
  "datafusion-physical-expr-common",
+ "datasketches",
  "env_logger",
  "hex",
  "itertools 0.15.0",
@@ -2743,6 +2744,12 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-test",
 ]
+
+[[package]]
+name = "datasketches"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "664a39706515e5585618f0c835cac28b5038a5025f49d242fa788118e1acc588"
 
 [[package]]
 name = "deranged"

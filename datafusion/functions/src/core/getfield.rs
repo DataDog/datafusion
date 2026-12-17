@@ -175,10 +175,6 @@ fn process_map_with_nested_key(
         MutableArrayData::with_capacities(vec![&original_data], true, capacity);
 
     for entry in 0..map_array.len() {
-        if map_array.is_null(entry) {
-            mutable.try_extend_nulls(1)?;
-            continue;
-        }
         let start = map_array.value_offsets()[entry] as usize;
         let end = map_array.value_offsets()[entry + 1] as usize;
 
