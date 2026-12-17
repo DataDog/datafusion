@@ -474,27 +474,6 @@ impl RowGroupAccessPlanFilter {
     }
 
     /// Evaluate loaded bloom filters for a subset of currently surviving row
-    /// groups against `predicate`, skipping any row group proven not to match
-    /// and incrementing `row_groups_pruned_bloom_filter` for each pruned row
-    /// group.
-    ///
-    /// Unlike [`Self::prune_by_bloom_filters`], this does not record `matched`
-    /// counts for surviving row groups so multi-pass column-by-column Bloom
-    /// pruning can record `matched` once after the final pass.
-    pub(crate) fn prune_subset_by_bloom_filters<'a>(
-        &mut self,
-        predicate: &PruningPredicate,
-        metrics: &ParquetMetricSet,
-        row_group_bloom_filters: impl IntoIterator<Item = (usize, &'a BloomFilterStatistics)>,
-    ) {
-        self.prune_subset_by_bloom_filters_all(
-            &[predicate],
-            metrics,
-            row_group_bloom_filters,
-        );
-    }
-
-    /// Evaluate loaded bloom filters for a subset of currently surviving row
     /// groups against all provided [`PruningPredicate`] conjuncts.
     ///
     /// A row group is skipped as soon as any predicate proves it cannot contain

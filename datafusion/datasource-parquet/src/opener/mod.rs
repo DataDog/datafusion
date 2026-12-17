@@ -506,20 +506,46 @@ struct RowGroupsPrunedParquetOpen {
 }
 
 /// Maximum aggregate Bloom filter byte length fetched and held in memory per
-/// `get_byte_ranges` batch for a single column.
+/// `get_byte_ranges` batch for a single physical leaf column.
 const MAX_BLOOM_FILTER_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-/// Candidate column eligible for Bloom filter pruning.
-struct BloomFilterCandidate {
+/// Scalar column binding resolved to a Parquet physical leaf for Bloom pruning.
+struct ScalarBloomBinding {
     column_name: String,
-    column_idx: usize,
     physical_type: Type,
     type_length: i32,
+}
+
+/// Candidate Parquet physical leaf column eligible for Bloom filter pruning.
+///
+/// Keyed by physical leaf index (`column_idx`) so a leaf referenced by
+/// multiple guarantees or across both `pruning_predicate` and
+/// `element_pruning_predicate` is fetched and decoded once per row group.
+struct BloomFilterCandidate {
+    column_idx: usize,
+    scalar_bindings: Vec<ScalarBloomBinding>,
+    element_bindings: Vec<(ElementTarget, ElementLeafEncoding)>,
     num_literals: usize,
     /// Sum of positive `bloom_filter_length` values across currently surviving
-    /// row groups, or `u64::MAX` when any surviving row group has a bloom
-    /// filter offset without a valid positive length.
+    /// row groups, or `u64::MAX` when any surviving row group has a usable
+    /// bloom filter offset without a valid positive length.
     total_bloom_filter_length: u64,
+}
+
+impl BloomFilterCandidate {
+    fn is_element_only(&self) -> bool {
+        self.scalar_bindings.is_empty()
+    }
+
+    fn debug_label(&self) -> String {
+        if let Some(binding) = self.scalar_bindings.first() {
+            binding.column_name.clone()
+        } else if let Some((target, _)) = self.element_bindings.first() {
+            format!("{target}")
+        } else {
+            format!("leaf#{}", self.column_idx)
+        }
+    }
 }
 
 impl ParquetOpenState {
@@ -575,39 +601,70 @@ impl ParquetOpenState {
                 )))
             }
             ParquetOpenState::PruneWithStatistics(prepared) => {
-                let prepared_row_groups = (*prepared).prune_row_groups()?;
+                let mut prepared_row_groups = (*prepared).prune_row_groups()?;
+                let bloom_predicates = prepared_row_groups.bloom_pruning_predicates();
                 if prepared_row_groups
                     .prepared
                     .loaded
                     .prepared
                     .enable_bloom_filter
                     && prepared_row_groups.row_groups.has_remaining_row_groups()
-                    && let Some(predicate) =
-                        prepared_row_groups.prepared.pruning_predicate.clone()
+                    && !bloom_predicates.is_empty()
                 {
-                    let candidates =
-                        prepared_row_groups.bloom_filter_candidates(&predicate);
-                    if !candidates.is_empty() {
-                        Ok(ParquetOpenState::LoadBloomFilters(
-                            prepared_row_groups
-                                .prune_with_bloom_filters(predicate, candidates)
-                                .boxed(),
-                        ))
-                    } else {
+                    let predicate_refs: Vec<&PruningPredicate> =
+                        bloom_predicates.iter().map(Arc::as_ref).collect();
+                    if predicate_refs
+                        .iter()
+                        .any(|p| is_constant_false(p.predicate_expr()))
+                    {
+                        let empty_stats = BloomFilterStatistics::new();
+                        let surviving_rgs: Vec<usize> =
+                            prepared_row_groups.row_groups.row_group_indexes().collect();
+                        let metrics =
+                            &prepared_row_groups.prepared.loaded.prepared.metric_set;
                         prepared_row_groups
-                            .prepared
-                            .loaded
-                            .prepared
-                            .metric_set
-                            .row_groups_pruned_bloom_filter
-                            .add_matched(
-                                prepared_row_groups
-                                    .row_groups
-                                    .remaining_row_group_count(),
+                            .row_groups
+                            .prune_subset_by_bloom_filters_all(
+                                &predicate_refs,
+                                metrics,
+                                surviving_rgs
+                                    .into_iter()
+                                    .map(|rg_idx| (rg_idx, &empty_stats)),
                             );
+                        metrics.row_groups_pruned_bloom_filter.add_matched(
+                            prepared_row_groups.row_groups.remaining_row_group_count(),
+                        );
                         Ok(ParquetOpenState::PreparePageIndex(Box::new(
                             prepared_row_groups,
                         )))
+                    } else {
+                        let candidates =
+                            prepared_row_groups.bloom_filter_candidates(&predicate_refs);
+                        if !candidates.is_empty() {
+                            Ok(ParquetOpenState::LoadBloomFilters(
+                                prepared_row_groups
+                                    .prune_with_bloom_filters(
+                                        bloom_predicates,
+                                        candidates,
+                                    )
+                                    .boxed(),
+                            ))
+                        } else {
+                            prepared_row_groups
+                                .prepared
+                                .loaded
+                                .prepared
+                                .metric_set
+                                .row_groups_pruned_bloom_filter
+                                .add_matched(
+                                    prepared_row_groups
+                                        .row_groups
+                                        .remaining_row_group_count(),
+                                );
+                            Ok(ParquetOpenState::PreparePageIndex(Box::new(
+                                prepared_row_groups,
+                            )))
+                        }
                     }
                 } else {
                     Ok(ParquetOpenState::PreparePageIndex(Box::new(
@@ -1352,30 +1409,43 @@ impl RowGroupsPrunedParquetOpen {
         Ok(self)
     }
 
-    /// Extract deterministically ordered `Guarantee::In` Bloom filter candidate
-    /// columns that have at least one Bloom filter across currently surviving
-    /// row groups.
+    /// Return all active Bloom pruning predicates (both the optional regular
+    /// scan predicate and the optional pruning-only element predicate).
+    fn bloom_pruning_predicates(&self) -> Vec<Arc<PruningPredicate>> {
+        [
+            self.prepared.pruning_predicate.clone(),
+            self.prepared.element_pruning_predicate.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Extract deterministically ordered physical-leaf Bloom filter candidates
+    /// (scalar `Guarantee::In` leaves first, then nested element leaves) across
+    /// all active predicates that have at least one usable Bloom filter across
+    /// currently surviving row groups.
     fn bloom_filter_candidates(
         &self,
-        predicate: &PruningPredicate,
+        predicates: &[&PruningPredicate],
     ) -> Vec<BloomFilterCandidate> {
         extract_bloom_filter_candidates(
-            predicate,
+            predicates,
             self.prepared.loaded.reader_metadata.metadata(),
             &self.prepared.loaded.prepared.physical_file_schema,
             &self.row_groups,
         )
     }
 
-    /// Load and evaluate Bloom filters column-by-column for currently surviving
+    /// Load and evaluate Bloom filters leaf-by-leaf for currently surviving
     /// row groups, stopping early if all row groups are pruned.
     async fn prune_with_bloom_filters(
         self,
-        predicate: Arc<PruningPredicate>,
+        predicates: Vec<Arc<PruningPredicate>>,
         candidates: Vec<BloomFilterCandidate>,
     ) -> Result<Self> {
         self.prune_with_bloom_filters_with_batch_budget(
-            predicate,
+            predicates,
             candidates,
             MAX_BLOOM_FILTER_BATCH_BYTES,
         )
@@ -1386,7 +1456,7 @@ impl RowGroupsPrunedParquetOpen {
     /// verify bounded multi-batch splitting deterministically.
     async fn prune_with_bloom_filters_with_batch_budget(
         mut self,
-        predicate: Arc<PruningPredicate>,
+        predicates: Vec<Arc<PruningPredicate>>,
         candidates: Vec<BloomFilterCandidate>,
         batch_budget: usize,
     ) -> Result<Self> {
@@ -1401,6 +1471,8 @@ impl RowGroupsPrunedParquetOpen {
             .object_meta
             .size;
         let has_file_decryption = self.prepared.loaded.prepared.has_file_decryption();
+        let predicate_refs: Vec<&PruningPredicate> =
+            predicates.iter().map(Arc::as_ref).collect();
         let mut fallback_builder: Option<
             ParquetRecordBatchStreamBuilder<Box<dyn AsyncFileReader>>,
         > = None;
@@ -1421,6 +1493,12 @@ impl RowGroupsPrunedParquetOpen {
                 let Some(offset) = col_meta.bloom_filter_offset() else {
                     continue;
                 };
+                // Nested element leaves require both offset and length; unsized
+                // chunks fail open without invoking the legacy fallback reader.
+                if candidate.is_element_only() && col_meta.bloom_filter_length().is_none()
+                {
+                    continue;
+                }
                 if has_file_decryption {
                     fallback_rgs.push(rg_idx);
                     continue;
@@ -1434,7 +1512,7 @@ impl RowGroupsPrunedParquetOpen {
                                     "Ignoring invalid bloom filter byte range \
                                      (offset={offset}, length={length}, file_size={file_size}) \
                                      for row group {rg_idx}, column {}",
-                                    candidate.column_name
+                                    candidate.debug_label()
                                 );
                                 metrics.predicate_evaluation_errors.add(1);
                             }
@@ -1448,7 +1526,7 @@ impl RowGroupsPrunedParquetOpen {
                                 "Ignoring invalid bloom filter offset \
                                  (offset={offset}, file_size={file_size}) \
                                  for row group {rg_idx}, column {}",
-                                candidate.column_name
+                                candidate.debug_label()
                             );
                             metrics.predicate_evaluation_errors.add(1);
                         }
@@ -1497,7 +1575,7 @@ impl RowGroupsPrunedParquetOpen {
                                         "Ignoring bloom filter buffer with unexpected length \
                                          for row group {rg_idx}, column {}: expected {} bytes \
                                          for range {range:?}, got {} bytes",
-                                        candidate.column_name,
+                                        candidate.debug_label(),
                                         range.end - range.start,
                                         buf.len()
                                     );
@@ -1508,14 +1586,16 @@ impl RowGroupsPrunedParquetOpen {
                                     Ok(sbbf) if sbbf.num_blocks() > 0 => {
                                         batch_bloom_filters.push((
                                             *rg_idx,
-                                            single_column_bloom_stats(&candidate, sbbf),
+                                            single_candidate_bloom_stats(
+                                                &candidate, sbbf,
+                                            ),
                                         ));
                                     }
                                     Ok(_) => {
                                         debug!(
                                             "Ignoring empty bloom filter (0 blocks) for row \
                                              group {rg_idx}, column {}",
-                                            candidate.column_name
+                                            candidate.debug_label()
                                         );
                                         metrics.predicate_evaluation_errors.add(1);
                                     }
@@ -1523,7 +1603,7 @@ impl RowGroupsPrunedParquetOpen {
                                         debug!(
                                             "Ignoring error decoding bloom filter for row \
                                              group {rg_idx}, column {}: {e}",
-                                            candidate.column_name
+                                            candidate.debug_label()
                                         );
                                         metrics.predicate_evaluation_errors.add(1);
                                     }
@@ -1538,8 +1618,8 @@ impl RowGroupsPrunedParquetOpen {
                 }
 
                 if !batch_bloom_filters.is_empty() {
-                    self.row_groups.prune_subset_by_bloom_filters(
-                        predicate.as_ref(),
+                    self.row_groups.prune_subset_by_bloom_filters_all(
+                        &predicate_refs,
                         &metrics,
                         batch_bloom_filters
                             .iter()
@@ -1580,9 +1660,9 @@ impl RowGroupsPrunedParquetOpen {
                         .await
                     {
                         Ok(Some(sbbf)) if sbbf.num_blocks() > 0 => {
-                            let stats = single_column_bloom_stats(&candidate, sbbf);
-                            self.row_groups.prune_subset_by_bloom_filters(
-                                predicate.as_ref(),
+                            let stats = single_candidate_bloom_stats(&candidate, sbbf);
+                            self.row_groups.prune_subset_by_bloom_filters_all(
+                                &predicate_refs,
                                 &metrics,
                                 std::iter::once((rg_idx, &stats)),
                             );
@@ -1591,7 +1671,7 @@ impl RowGroupsPrunedParquetOpen {
                             debug!(
                                 "Ignoring empty bloom filter (0 blocks) for row group \
                                  {rg_idx}, column {}",
-                                candidate.column_name
+                                candidate.debug_label()
                             );
                             metrics.predicate_evaluation_errors.add(1);
                         }
@@ -1620,17 +1700,41 @@ fn is_constant_false(expr: &Arc<dyn PhysicalExpr>) -> bool {
         .is_some_and(|lit| matches!(lit.value(), ScalarValue::Boolean(Some(false))))
 }
 
-fn single_column_bloom_stats(
+fn single_candidate_bloom_stats(
     candidate: &BloomFilterCandidate,
     sbbf: Sbbf,
 ) -> BloomFilterStatistics {
-    let mut stats = BloomFilterStatistics::with_capacity(1);
-    stats.insert(
-        candidate.column_name.as_str(),
-        sbbf,
-        candidate.physical_type,
-        candidate.type_length,
-    );
+    let mut stats = BloomFilterStatistics::with_capacity(candidate.scalar_bindings.len());
+    if candidate.scalar_bindings.is_empty() {
+        stats.insert_element_bindings(
+            candidate.column_idx,
+            sbbf,
+            &candidate.element_bindings,
+        );
+        return stats;
+    }
+    if !candidate.element_bindings.is_empty() {
+        stats.insert_element_bindings(
+            candidate.column_idx,
+            sbbf.clone(),
+            &candidate.element_bindings,
+        );
+    }
+    let last_idx = candidate.scalar_bindings.len() - 1;
+    let mut sbbf = Some(sbbf);
+    for (i, binding) in candidate.scalar_bindings.iter().enumerate() {
+        let filter = if i == last_idx {
+            sbbf.take().expect("last binding takes ownership")
+        } else {
+            sbbf.as_ref().expect("sbbf present").clone()
+        };
+        stats.insert(
+            binding.column_name.as_str(),
+            filter,
+            binding.physical_type,
+            binding.type_length,
+        );
+    }
     stats
 }
 
@@ -1663,8 +1767,47 @@ fn next_bloom_batch_end(
     end
 }
 
+fn leaf_bloom_filter_size(
+    parquet_metadata: &ParquetMetaData,
+    surviving_rgs: &[usize],
+    column_idx: usize,
+    require_length: bool,
+) -> Option<u64> {
+    let mut has_any_bloom_filter = false;
+    let mut total_length: u64 = 0;
+    let mut has_unknown_length = false;
+
+    for &rg_idx in surviving_rgs {
+        let col_meta = parquet_metadata.row_group(rg_idx).column(column_idx);
+        if col_meta.bloom_filter_offset().is_none() {
+            continue;
+        }
+        if require_length && col_meta.bloom_filter_length().is_none() {
+            continue;
+        }
+        has_any_bloom_filter = true;
+        match col_meta
+            .bloom_filter_length()
+            .and_then(|l| u64::try_from(l).ok())
+        {
+            Some(len) if len > 0 => {
+                total_length = total_length.saturating_add(len);
+            }
+            _ => {
+                has_unknown_length = true;
+            }
+        }
+    }
+
+    has_any_bloom_filter.then_some(if has_unknown_length {
+        u64::MAX
+    } else {
+        total_length
+    })
+}
+
 fn extract_bloom_filter_candidates(
-    predicate: &PruningPredicate,
+    predicates: &[&PruningPredicate],
     parquet_metadata: &ParquetMetaData,
     physical_file_schema: &Schema,
     row_groups: &RowGroupAccessPlanFilter,
@@ -1675,73 +1818,126 @@ fn extract_bloom_filter_candidates(
         return Vec::new();
     }
 
+    // Key the I/O plan by physical leaf index so each `(row group, leaf)` SBBF
+    // is fetched and decoded at most once even when multiple guarantees or
+    // predicates target the same physical leaf.
+    let mut by_column_idx: HashMap<usize, BloomFilterCandidate> = HashMap::new();
+
     // Only `Guarantee::In` can prune via Bloom filters: Bloom filters have zero
     // false negatives, so they can prove a required literal is absent (`In`),
     // but cannot prove a row group contains only excluded values (`NotIn`).
-    let mut by_column_idx: HashMap<usize, BloomFilterCandidate> = HashMap::new();
-    for lg in predicate.literal_guarantees() {
-        if lg.guarantee != Guarantee::In || lg.literals.is_empty() {
-            continue;
-        }
-        let Some((column_idx, _)) =
-            parquet_column(parquet_schema, physical_file_schema, &lg.column.name)
-        else {
-            continue;
-        };
-
-        let num_literals = lg.literals.len();
-        if let Some(existing) = by_column_idx.get_mut(&column_idx) {
-            existing.num_literals = existing.num_literals.min(num_literals);
-            continue;
-        }
-
-        let mut has_any_bloom_filter = false;
-        let mut total_length: u64 = 0;
-        let mut has_unknown_length = false;
-        for &rg_idx in &surviving_rgs {
-            let col_meta = parquet_metadata.row_group(rg_idx).column(column_idx);
-            if col_meta.bloom_filter_offset().is_some() {
-                has_any_bloom_filter = true;
-                match col_meta
-                    .bloom_filter_length()
-                    .and_then(|l| u64::try_from(l).ok())
-                {
-                    Some(len) if len > 0 => {
-                        total_length = total_length.saturating_add(len);
-                    }
-                    _ => {
-                        has_unknown_length = true;
-                    }
-                }
+    for predicate in predicates {
+        for lg in predicate.literal_guarantees() {
+            if lg.guarantee != Guarantee::In || lg.literals.is_empty() {
+                continue;
             }
-        }
+            let Some((column_idx, _)) =
+                parquet_column(parquet_schema, physical_file_schema, &lg.column.name)
+            else {
+                continue;
+            };
 
-        if !has_any_bloom_filter {
-            continue;
-        }
+            let num_literals = lg.literals.len();
+            if let Some(existing) = by_column_idx.get_mut(&column_idx) {
+                existing.num_literals = existing.num_literals.min(num_literals);
+                if !existing
+                    .scalar_bindings
+                    .iter()
+                    .any(|b| b.column_name == lg.column.name)
+                {
+                    let col_descr = parquet_schema.column(column_idx);
+                    existing.scalar_bindings.push(ScalarBloomBinding {
+                        column_name: lg.column.name.clone(),
+                        physical_type: col_descr.physical_type(),
+                        type_length: col_descr.type_length(),
+                    });
+                }
+                continue;
+            }
 
-        let col_descr = parquet_schema.column(column_idx);
-        by_column_idx.insert(
-            column_idx,
-            BloomFilterCandidate {
-                column_name: lg.column.name.clone(),
+            let Some(total_bloom_filter_length) = leaf_bloom_filter_size(
+                parquet_metadata,
+                &surviving_rgs,
                 column_idx,
-                physical_type: col_descr.physical_type(),
-                type_length: col_descr.type_length(),
-                num_literals,
-                total_bloom_filter_length: if has_unknown_length {
-                    u64::MAX
-                } else {
-                    total_length
+                false,
+            ) else {
+                continue;
+            };
+
+            let col_descr = parquet_schema.column(column_idx);
+            by_column_idx.insert(
+                column_idx,
+                BloomFilterCandidate {
+                    column_idx,
+                    scalar_bindings: vec![ScalarBloomBinding {
+                        column_name: lg.column.name.clone(),
+                        physical_type: col_descr.physical_type(),
+                        type_length: col_descr.type_length(),
+                    }],
+                    element_bindings: Vec::new(),
+                    num_literals,
+                    total_bloom_filter_length,
                 },
-            },
-        );
+            );
+        }
     }
 
+    // Collect nested List/Map element guarantees across all active predicates.
+    for predicate in predicates {
+        for eg in predicate.element_guarantees() {
+            if eg.literals().is_empty() {
+                continue;
+            }
+            let target = eg.target();
+            let Some((column_idx, encoding)) =
+                resolve_element_leaf(parquet_schema, physical_file_schema, target)
+            else {
+                continue;
+            };
+
+            let num_literals = eg.literals().len();
+            if let Some(existing) = by_column_idx.get_mut(&column_idx) {
+                existing.num_literals = existing.num_literals.min(num_literals);
+                if !existing
+                    .element_bindings
+                    .iter()
+                    .any(|(existing_target, _)| existing_target == target)
+                {
+                    existing.element_bindings.push((target.clone(), encoding));
+                }
+                continue;
+            }
+
+            let Some(total_bloom_filter_length) = leaf_bloom_filter_size(
+                parquet_metadata,
+                &surviving_rgs,
+                column_idx,
+                true,
+            ) else {
+                continue;
+            };
+
+            by_column_idx.insert(
+                column_idx,
+                BloomFilterCandidate {
+                    column_idx,
+                    scalar_bindings: Vec::new(),
+                    element_bindings: vec![(target.clone(), encoding)],
+                    num_literals,
+                    total_bloom_filter_length,
+                },
+            );
+        }
+    }
+
+    // Evaluate scalar leaves before nested element leaves so scalar rejections
+    // short-circuit nested SBBF I/O; within each tier, prefer fewer literals
+    // and smaller aggregate SBBF byte length.
     let mut candidates: Vec<BloomFilterCandidate> = by_column_idx.into_values().collect();
     candidates.sort_by(|a, b| {
-        a.num_literals
-            .cmp(&b.num_literals)
+        a.is_element_only()
+            .cmp(&b.is_element_only())
+            .then_with(|| a.num_literals.cmp(&b.num_literals))
             .then_with(|| {
                 a.total_bloom_filter_length
                     .cmp(&b.total_bloom_filter_length)
@@ -2532,6 +2728,15 @@ mod test {
         /// Set the predicate.
         fn with_predicate(mut self, predicate: Arc<dyn PhysicalExpr>) -> Self {
             self.predicate = Some(predicate);
+            self
+        }
+
+        /// Set the pruning-only element predicate.
+        fn with_element_pruning_predicate(
+            mut self,
+            predicate: Arc<dyn PhysicalExpr>,
+        ) -> Self {
+            self.element_pruning_predicate = Some(predicate);
             self
         }
 
@@ -5388,10 +5593,12 @@ mod test {
             let loaded = prepared.load().await.unwrap();
             let filters = loaded.prepare_filters().unwrap();
             let pruned_stats = filters.prune_row_groups().unwrap();
-            let pred = pruned_stats.prepared.pruning_predicate.clone().unwrap();
-            let candidates = pruned_stats.bloom_filter_candidates(&pred);
+            let preds = pruned_stats.bloom_pruning_predicates();
+            let pred_refs: Vec<&PruningPredicate> =
+                preds.iter().map(Arc::as_ref).collect();
+            let candidates = pruned_stats.bloom_filter_candidates(&pred_refs);
             let pruned_bloom = pruned_stats
-                .prune_with_bloom_filters_with_batch_budget(pred, candidates, budget)
+                .prune_with_bloom_filters_with_batch_budget(preds, candidates, budget)
                 .await
                 .unwrap();
             let rows = count_stream_rows(pruned_bloom.build_stream().unwrap()).await;
@@ -8021,6 +8228,423 @@ mod test {
             );
             assert_eq!(stats_fully_matched(&metrics), 1);
             assert_eq!(bloom_metrics(&metrics), vec![(1, 1)]);
+            assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
+        }
+
+        #[tokio::test]
+        async fn unified_scalar_list_and_map_bloom_batches_and_short_circuits_io() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let item_field = Arc::new(Field::new("item", DataType::Utf8, true));
+            let map_fields = Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Utf8, true),
+            ]);
+            let entries_field = Arc::new(Field::new(
+                "entries",
+                DataType::Struct(map_fields.clone()),
+                false,
+            ));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("k", DataType::Utf8, false),
+                Field::new("tags", DataType::List(Arc::clone(&item_field)), true),
+                Field::new("m", DataType::Map(Arc::clone(&entries_field), false), true),
+            ]));
+
+            let make_rg = |base_id: i32, k_mid: &str, tag_val: &str, map_key: &str| {
+                // Every RG spans k in ["aaa", "zzz"] so statistics cannot prune `k = 'hit'`.
+                let ids = vec![base_id, base_id + 1, base_id + 2];
+                let ks = vec!["aaa", k_mid, "zzz"];
+                let tags = ListArray::new(
+                    Arc::clone(&item_field),
+                    OffsetBuffer::from_lengths([1, 1, 1]),
+                    Arc::new(StringArray::from(vec![tag_val, tag_val, tag_val])),
+                    None,
+                );
+                let entries = StructArray::new(
+                    map_fields.clone(),
+                    vec![
+                        Arc::new(StringArray::from(vec![map_key, map_key, map_key]))
+                            as ArrayRef,
+                        Arc::new(StringArray::from(vec!["v", "v", "v"])) as ArrayRef,
+                    ],
+                    None,
+                );
+                let map = MapArray::new(
+                    Arc::clone(&entries_field),
+                    OffsetBuffer::from_lengths([1, 1, 1]),
+                    entries,
+                    None,
+                    false,
+                );
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(ids)),
+                        Arc::new(StringArray::from(ks)),
+                        Arc::new(tags),
+                        Arc::new(map),
+                    ],
+                )
+                .unwrap()
+            };
+
+            // RG 0: rejected by scalar `k = 'hit'`
+            // RG 1: survives `k`, rejected by pushed-down List `array_has(tags, 't_ok')`
+            // RG 2: survives `k` and `tags`, rejected by residual Map `array_has(map_keys(m), 'mk')`
+            // RG 3: survives all three Bloom passes
+            let batches = vec![
+                make_rg(0, "miss", "t_ok", "mk"),
+                make_rg(10, "hit", "t_miss", "mk"),
+                make_rg(20, "hit", "t_ok", "other"),
+                make_rg(30, "hit", "t_ok", "mk"),
+            ];
+
+            let list_leaf_path: &[&str] = &["tags", "list", "item"];
+            let props =
+                bloom_writer_builder(3, &[&["k"], list_leaf_path, MAP_KEY_PATH]).build();
+            let path = "unified_scalar_list_map_bloom.parquet";
+            let file = write_partitioned(&store, path, batches, Some(props)).await;
+            let footer_only_metadata =
+                read_parquet_metadata_from_store(&store, path, PageIndexPolicy::Skip)
+                    .await;
+
+            // Physical leaf indices: 0 = id, 1 = k, 2 = tags.list.item, 3 = m.entries.key, 4 = m.entries.value
+            let k_spans = column_bloom_filter_spans(&footer_only_metadata, 1);
+            let tags_spans = column_bloom_filter_spans(&footer_only_metadata, 2);
+            let map_key_spans = column_bloom_filter_spans(&footer_only_metadata, 3);
+            assert_eq!(k_spans.len(), 4);
+            assert_eq!(tags_spans.len(), 4);
+            assert_eq!(map_key_spans.len(), 4);
+
+            // 1. Bloom enabled: scalar -> list -> map batched exact-range reads with short-circuiting.
+            let (factory, io) =
+                recording_factory(&store, Arc::clone(&footer_only_metadata));
+            let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_bloom_filter_on_read(true)
+                .with_parquet_file_reader_factory(factory);
+            let filters = vec![
+                logical2physical(&col("k").eq(lit("hit")), schema.as_ref()),
+                logical2physical(&array_has(col("tags"), lit("t_ok")), schema.as_ref()),
+                map_has_key(schema.as_ref(), "mk"),
+            ];
+            let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+            assert!(matches!(
+                prop.filters.as_slice(),
+                [PushedDown::Yes, PushedDown::Yes, PushedDown::No]
+            ));
+            let pq_src = prop
+                .updated_node
+                .unwrap()
+                .downcast_ref::<ParquetSource>()
+                .unwrap()
+                .clone();
+            let metrics = pq_src.metrics().clone();
+            let morsel = pq_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows = scan_rows(morsel.as_ref(), file.clone()).await;
+
+            assert_eq!(
+                rows, 1,
+                "only the single matching row in RG 3 should survive"
+            );
+            assert_eq!(io.create_reader_calls(), 1);
+            assert_eq!(bloom_metrics(&metrics), vec![(3, 1)]);
+
+            // Scalar `k` must fetch all 4 RGs in one batched get_byte_ranges call.
+            assert_eq!(io.requests_overlapping(&k_spans), vec![k_spans.clone()]);
+            // List `tags` must NOT fetch RG 0 (pruned by scalar `k`); fetches RG 1..=3 in one batch.
+            assert_eq!(
+                io.requests_overlapping(&tags_spans),
+                vec![tags_spans[1..].to_vec()]
+            );
+            assert_eq!(io.count_overlapping(&tags_spans[0..1]), 0);
+            // Map `m.key` must NOT fetch RG 0 or RG 1 (pruned by `k` and `tags`); fetches RG 2..=3 in one batch.
+            assert_eq!(
+                io.requests_overlapping(&map_key_spans),
+                vec![map_key_spans[2..].to_vec()]
+            );
+            assert_eq!(io.count_overlapping(&map_key_spans[0..2]), 0);
+
+            // Ordering: scalar batch strictly before list batch strictly before map batch.
+            let k_req = io.overlapping_request_indices(&k_spans)[0];
+            let tags_req = io.overlapping_request_indices(&tags_spans)[0];
+            let map_req = io.overlapping_request_indices(&map_key_spans)[0];
+            assert!(k_req < tags_req && tags_req < map_req);
+
+            // 2. Bloom disabled control: zero Bloom reads, all 4 RGs counted matched once.
+            let (factory_off, io_off) =
+                recording_factory(&store, Arc::clone(&footer_only_metadata));
+            let src_off = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_bloom_filter_on_read(false)
+                .with_parquet_file_reader_factory(factory_off);
+            let filters_off = vec![
+                logical2physical(&col("k").eq(lit("hit")), schema.as_ref()),
+                logical2physical(&array_has(col("tags"), lit("t_ok")), schema.as_ref()),
+                map_has_key(schema.as_ref(), "mk"),
+            ];
+            let prop_off = src_off
+                .try_pushdown_filters(filters_off, &pushdown_cfg())
+                .unwrap();
+            let pq_src_off = prop_off
+                .updated_node
+                .unwrap()
+                .downcast_ref::<ParquetSource>()
+                .unwrap()
+                .clone();
+            let metrics_off = pq_src_off.metrics().clone();
+            let morsel_off = pq_src_off
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows_off = scan_rows(morsel_off.as_ref(), file).await;
+            // Without Map Bloom pruning, both RG 2 and RG 3 pass pushed-down `k` + `tags` RowFilter.
+            assert_eq!(rows_off, 2);
+            assert_eq!(io_off.count_overlapping(&k_spans), 0);
+            assert_eq!(io_off.count_overlapping(&tags_spans), 0);
+            assert_eq!(io_off.count_overlapping(&map_key_spans), 0);
+            assert_eq!(bloom_metrics(&metrics_off), vec![(0, 4)]);
+        }
+
+        #[tokio::test]
+        async fn shared_element_leaf_across_predicates_fetched_once() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (schema, file) = write_list(
+                &store,
+                "shared_element_leaf.parquet",
+                DataType::Utf8,
+                vec![
+                    // RG 0 satisfies predicate ('a') but fails element_pruning_predicate ('b').
+                    Arc::new(StringArray::from(vec!["a", "x"])),
+                    // RG 1 fails predicate ('a') but satisfies element_pruning_predicate ('b').
+                    Arc::new(StringArray::from(vec!["b", "y"])),
+                    // RG 2 satisfies both ('a' and 'b').
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                ],
+                None,
+            )
+            .await;
+
+            let footer_only_metadata = read_parquet_metadata_from_store(
+                &store,
+                "shared_element_leaf.parquet",
+                PageIndexPolicy::Skip,
+            )
+            .await;
+            let tags_spans = column_bloom_filter_spans(&footer_only_metadata, 1);
+            assert_eq!(tags_spans.len(), 3);
+
+            let (factory, io) =
+                recording_factory(&store, Arc::clone(&footer_only_metadata));
+            let metrics = ExecutionPlanMetricsSet::new();
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_predicate(logical2physical(
+                    &array_has(col("tags"), lit("a")),
+                    schema.as_ref(),
+                ))
+                .with_element_pruning_predicate(logical2physical(
+                    &array_has(col("tags"), lit("b")),
+                    schema.as_ref(),
+                ))
+                .with_enable_bloom_filter(true)
+                .with_parquet_file_reader_factory(factory)
+                .with_metrics(metrics.clone())
+                .build();
+
+            let rows = scan_rows(&morselizer, file).await;
+            assert_eq!(rows, 1, "only RG 2 contains both 'a' and 'b'");
+            assert_eq!(io.create_reader_calls(), 1);
+            assert_eq!(
+                io.requests_overlapping(&tags_spans),
+                vec![tags_spans.clone()],
+                "shared physical leaf across both predicates must be fetched once in a single batch"
+            );
+            assert_eq!(bloom_metrics(&metrics), vec![(2, 1)]);
+        }
+
+        #[tokio::test]
+        async fn element_only_map_bloom_respects_bounded_byte_range_batching() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH]).build();
+            let path = "element_only_bounded_batching.parquet";
+            let file = write_partitioned(
+                &store,
+                path,
+                vec![
+                    id_map_batch(&schema, &ef, &entries_field, &[0, 1, 2, 3], "miss0"),
+                    id_map_batch(&schema, &ef, &entries_field, &[10, 11, 12, 13], "k"),
+                    id_map_batch(
+                        &schema,
+                        &ef,
+                        &entries_field,
+                        &[20, 21, 22, 23],
+                        "miss2",
+                    ),
+                ],
+                Some(props),
+            )
+            .await;
+
+            let footer_only_metadata =
+                read_parquet_metadata_from_store(&store, path, PageIndexPolicy::Skip)
+                    .await;
+            // Physical leaf indices: 0 = id, 1 = m.entries.key, 2 = m.entries.value
+            let map_key_spans = column_bloom_filter_spans(&footer_only_metadata, 1);
+            assert_eq!(map_key_spans.len(), 3);
+            let two_rg_budget = usize::try_from(
+                (map_key_spans[0].end - map_key_spans[0].start)
+                    + (map_key_spans[1].end - map_key_spans[1].start),
+            )
+            .unwrap();
+
+            for (budget, expected_batches) in [
+                (MAX_BLOOM_FILTER_BATCH_BYTES, vec![map_key_spans.clone()]),
+                (
+                    two_rg_budget,
+                    vec![map_key_spans[0..2].to_vec(), vec![map_key_spans[2].clone()]],
+                ),
+                // Oversized-singleton rule: budget smaller than a single SBBF still
+                // advances one range per request.
+                (
+                    1,
+                    vec![
+                        vec![map_key_spans[0].clone()],
+                        vec![map_key_spans[1].clone()],
+                        vec![map_key_spans[2].clone()],
+                    ],
+                ),
+            ] {
+                let (factory, io) =
+                    recording_factory(&store, Arc::clone(&footer_only_metadata));
+                let metrics = ExecutionPlanMetricsSet::new();
+                let morselizer = ParquetMorselizerBuilder::new()
+                    .with_store(Arc::clone(&store))
+                    .with_schema(Arc::clone(&schema))
+                    .with_element_pruning_predicate(map_has_key(schema.as_ref(), "k"))
+                    .with_enable_bloom_filter(true)
+                    .with_parquet_file_reader_factory(factory)
+                    .with_metrics(metrics.clone())
+                    .build();
+
+                let prepared = morselizer.prepare_open_file(file.clone()).unwrap();
+                let loaded = prepared.load().await.unwrap();
+                let filters = loaded.prepare_filters().unwrap();
+                let pruned_stats = filters.prune_row_groups().unwrap();
+                assert!(pruned_stats.prepared.pruning_predicate.is_none());
+                assert!(pruned_stats.prepared.element_pruning_predicate.is_some());
+
+                let preds = pruned_stats.bloom_pruning_predicates();
+                let pred_refs: Vec<&PruningPredicate> =
+                    preds.iter().map(Arc::as_ref).collect();
+                let candidates = pruned_stats.bloom_filter_candidates(&pred_refs);
+                assert_eq!(candidates.len(), 1);
+                let pruned_bloom = pruned_stats
+                    .prune_with_bloom_filters_with_batch_budget(preds, candidates, budget)
+                    .await
+                    .unwrap();
+                let rows = count_stream_rows(pruned_bloom.build_stream().unwrap()).await;
+
+                assert_eq!(rows, 4, "exact row parity for budget={budget}");
+                assert_eq!(
+                    io.requests_overlapping(&map_key_spans),
+                    expected_batches,
+                    "element-only map bloom ranges must split cleanly for budget={budget}"
+                );
+                assert_eq!(io.create_reader_calls(), 1);
+                assert_eq!(
+                    bloom_metrics(&metrics),
+                    vec![(2, 1)],
+                    "matched must be counted once across all batches for budget={budget}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn mixed_scalar_and_map_batched_bloom_preserves_fully_matched_and_page_index_skip()
+         {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+
+            // RG 0: partially matched on `id > 1`, pruned by Map Bloom.
+            // RG 1: fully matched on `id > 1`, pruned by Map Bloom.
+            // RG 2: fully matched on `id > 1`, survives Map Bloom -> only fully-matched survivor!
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH])
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let path = "mixed_batched_map_bloom_fully_matched.parquet";
+            let file = write_partitioned(
+                &store,
+                path,
+                vec![
+                    id_map_batch(&schema, &ef, &entries_field, &[-5, 0, 5, 10], "other"),
+                    id_map_batch(
+                        &schema,
+                        &ef,
+                        &entries_field,
+                        &[20, 21, 22, 23],
+                        "other",
+                    ),
+                    id_map_batch(&schema, &ef, &entries_field, &[30, 31, 32, 33], "k"),
+                ],
+                Some(props),
+            )
+            .await;
+
+            let footer_only_metadata =
+                read_parquet_metadata_from_store(&store, path, PageIndexPolicy::Skip)
+                    .await;
+            let page_index_spans = page_index_byte_spans(&footer_only_metadata);
+            let map_key_spans = column_bloom_filter_spans(&footer_only_metadata, 1);
+            assert!(!page_index_spans.is_empty());
+            assert_eq!(map_key_spans.len(), 3);
+
+            let (factory, io) = recording_factory(&store, footer_only_metadata);
+            let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_enable_page_index(true)
+                .with_bloom_filter_on_read(true)
+                .with_parquet_file_reader_factory(factory);
+            let filters = vec![
+                logical2physical(&col("id").gt(lit(1i32)), schema.as_ref()),
+                map_has_key(schema.as_ref(), "k"),
+            ];
+            let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+            assert!(matches!(
+                prop.filters.as_slice(),
+                [PushedDown::Yes, PushedDown::No]
+            ));
+            let pq_src = prop
+                .updated_node
+                .unwrap()
+                .downcast_ref::<ParquetSource>()
+                .unwrap()
+                .clone();
+            let metrics = pq_src.metrics().clone();
+            let morsel = pq_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows = scan_rows(morsel.as_ref(), file).await;
+
+            assert_eq!(rows, 4);
+            assert_eq!(io.create_reader_calls(), 1);
+            assert_eq!(
+                io.requests_overlapping(&map_key_spans),
+                vec![map_key_spans],
+                "all 3 row groups' map key SBBFs must be fetched in one batched get_byte_ranges call"
+            );
+            assert_eq!(
+                io.count_overlapping(&page_index_spans),
+                0,
+                "page index must be skipped when only a fully-matched row group survives map bloom"
+            );
+            assert_eq!(stats_fully_matched(&metrics), 2);
+            assert_eq!(bloom_metrics(&metrics), vec![(2, 1)]);
             assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
         }
     }
