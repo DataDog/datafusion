@@ -439,6 +439,24 @@ impl RowGroupAccessPlanFilter {
         metrics: &ParquetMetricSet,
         row_group_bloom_filters: &[BloomFilterStatistics],
     ) {
+        self.prune_by_bloom_filters_all(&[predicate], metrics, row_group_bloom_filters);
+    }
+
+    /// Prune remaining row groups using loaded bloom filters against all
+    /// provided [`PruningPredicate`] conjuncts.
+    ///
+    /// A row group is pruned as soon as any predicate proves it cannot contain
+    /// matching rows, and each surviving row group is accounted for exactly
+    /// once in `metrics.row_groups_pruned_bloom_filter`.
+    ///
+    /// # Panics
+    /// if `row_group_bloom_filters` does not have the same number of row groups as this set
+    pub(crate) fn prune_by_bloom_filters_all(
+        &mut self,
+        predicates: &[&PruningPredicate],
+        metrics: &ParquetMetricSet,
+        row_group_bloom_filters: &[BloomFilterStatistics],
+    ) {
         // scoped timer updates on drop
         let _timer_guard = metrics.bloom_filter_eval_time.timer();
 
@@ -448,17 +466,23 @@ impl RowGroupAccessPlanFilter {
                 continue;
             }
 
-            // Can this group be pruned?
-            let prune_group = match predicate.prune(stats) {
-                Ok(values) => !values[0],
-                Err(e) => {
-                    log::debug!(
-                        "Error evaluating row group predicate on bloom filter: {e}"
-                    );
-                    metrics.predicate_evaluation_errors.add(1);
-                    false
+            // Can this group be pruned by any Bloom pruning predicate?
+            let mut prune_group = false;
+            for predicate in predicates {
+                match predicate.prune(stats) {
+                    Ok(values) if !values[0] => {
+                        prune_group = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::debug!(
+                            "Error evaluating row group predicate on bloom filter: {e}"
+                        );
+                        metrics.predicate_evaluation_errors.add(1);
+                    }
                 }
-            };
+            }
 
             if prune_group {
                 metrics.row_groups_pruned_bloom_filter.add_pruned(1);

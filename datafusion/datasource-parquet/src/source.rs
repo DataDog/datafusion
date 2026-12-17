@@ -299,6 +299,11 @@ pub struct ParquetSource {
     pub(crate) table_schema: TableSchema,
     /// Optional predicate for row filtering during parquet scan
     pub(crate) predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Optional pruning-only element predicate extracted from non-pushable
+    /// filters (e.g. `Map` predicates via `map_keys`/`map_values`) for
+    /// row-group Bloom pruning. Kept separate from `predicate` so it does not
+    /// affect `identify_fully_matched_row_groups`, page pruning, or `RowFilter`.
+    pub(crate) element_pruning_predicate: Option<Arc<dyn PhysicalExpr>>,
     /// Optional user defined parquet file reader factory
     pub(crate) parquet_file_reader_factory: Option<Arc<dyn ParquetFileReaderFactory>>,
 
@@ -334,6 +339,7 @@ impl ParquetSource {
             table_parquet_options: TableParquetOptions::default(),
             metrics: ExecutionPlanMetricsSet::new(),
             predicate: None,
+            element_pruning_predicate: None,
             parquet_file_reader_factory: None,
 
             metadata_size_hint: None,
@@ -350,6 +356,9 @@ impl ParquetSource {
         table_parquet_options: TableParquetOptions,
     ) -> Self {
         self.table_parquet_options = table_parquet_options;
+        if !self.table_parquet_options.global.bloom_filter_on_read {
+            self.element_pruning_predicate = None;
+        }
         self
     }
 
@@ -364,7 +373,8 @@ impl ParquetSource {
         self
     }
 
-    /// Set predicate information.
+    /// Replaces the scan predicate. Any pruning-only element predicate collected
+    /// by [`Self::try_pushdown_filters`] is cleared.
     ///
     /// Predicates referencing virtual columns must go through
     /// [`Self::try_pushdown_filters`]. Passing them here with pushdown
@@ -373,6 +383,7 @@ impl ParquetSource {
     pub fn with_predicate(&self, predicate: Arc<dyn PhysicalExpr>) -> Self {
         let mut conf = self.clone();
         conf.predicate = Some(Arc::clone(&predicate));
+        conf.element_pruning_predicate = None;
         conf
     }
 
@@ -463,6 +474,9 @@ impl ParquetSource {
     /// If enabled, the reader will read by the bloom filter
     pub fn with_bloom_filter_on_read(mut self, bloom_filter_on_read: bool) -> Self {
         self.table_parquet_options.global.bloom_filter_on_read = bloom_filter_on_read;
+        if !bloom_filter_on_read {
+            self.element_pruning_predicate = None;
+        }
         self
     }
 
@@ -641,6 +655,10 @@ impl FileSource for ParquetSource {
             limit: args.limit,
             preserve_order: args.preserve_order,
             predicate: self.predicate.clone(),
+            element_pruning_predicate: self
+                .bloom_filter_on_read()
+                .then(|| self.element_pruning_predicate.clone())
+                .flatten(),
             table_schema: self.table_schema.clone(),
             metadata_size_hint: self.metadata_size_hint,
             metrics,
@@ -685,6 +703,11 @@ impl FileSource for ParquetSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.predicate.clone()
+    }
+
+    fn can_prune_rows(&self) -> bool {
+        self.predicate.is_some()
+            || (self.bloom_filter_on_read() && self.element_pruning_predicate.is_some())
     }
 
     fn try_pushdown_projection(
@@ -783,6 +806,7 @@ impl FileSource for ParquetSource {
                 // the actual predicates are built in reference to the physical schema of
                 // each file, which we do not have at this point and hence cannot use.
                 // Instead, we use the logical schema of the file (the table schema without partition columns).
+                let mut element_guarantees: Vec<String> = Vec::new();
                 if let Some(predicate) = &self.predicate {
                     let predicate_creation_errors = Count::new();
                     if let Some(pruning_predicate) = build_pruning_predicates(
@@ -803,21 +827,35 @@ impl FileSource for ParquetSource {
                             pruning_predicate.predicate_expr(),
                             guarantees.join(", ")
                         )?;
-                        let element_guarantees = pruning_predicate.element_guarantees();
-                        if !element_guarantees.is_empty() {
-                            let mut formatted = element_guarantees
+                        element_guarantees.extend(
+                            pruning_predicate
+                                .element_guarantees()
                                 .iter()
-                                .map(|item| format!("{item}"))
-                                .collect_vec();
-                            formatted.sort();
-                            write!(
-                                f,
-                                ", required_element_guarantees=[{}]",
-                                formatted.join(", ")
-                            )?;
-                        }
+                                .map(|item| format!("{item}")),
+                        );
                     }
-                };
+                }
+                if self.bloom_filter_on_read()
+                    && let Some(elem_predicate) = &self.element_pruning_predicate
+                {
+                    element_guarantees.extend(
+                        ElementGuarantee::analyze(
+                            elem_predicate,
+                            self.table_schema.table_schema(),
+                        )
+                        .iter()
+                        .map(|item| format!("{item}")),
+                    );
+                }
+                if !element_guarantees.is_empty() {
+                    element_guarantees.sort();
+                    element_guarantees.dedup();
+                    write!(
+                        f,
+                        ", required_element_guarantees=[{}]",
+                        element_guarantees.join(", ")
+                    )?;
+                }
                 Ok(())
             }
             DisplayFormatType::TreeRender => {
@@ -863,11 +901,12 @@ impl FileSource for ParquetSource {
             })
             .collect();
         let mut allowed_filters = Vec::new();
+        let mut element_pruning_filters = Vec::new();
         for f in &filters {
             match f.discriminant {
                 PushedDown::Yes => allowed_filters.push(Arc::clone(&f.predicate)),
                 PushedDown::No if self.bloom_filter_on_read() => {
-                    allowed_filters.extend(extract_element_pruning_conjuncts(
+                    element_pruning_filters.extend(extract_element_pruning_conjuncts(
                         &f.predicate,
                         pushable_schema,
                     ));
@@ -875,20 +914,35 @@ impl FileSource for ParquetSource {
                 PushedDown::No => {}
             }
         }
-        if allowed_filters.is_empty() {
+        if allowed_filters.is_empty() && element_pruning_filters.is_empty() {
             // No filters can be pushed down or used for pruning, so we can just return
             // the remaining filters and avoid replacing the source in the physical plan.
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(
                 vec![PushedDown::No; filters.len()],
             ));
         }
-        let predicate = match source.predicate {
-            Some(predicate) => {
-                conjunction(std::iter::once(predicate).chain(allowed_filters))
+        if !allowed_filters.is_empty() {
+            let predicate = match source.predicate {
+                Some(predicate) => {
+                    conjunction(std::iter::once(predicate).chain(allowed_filters))
+                }
+                None => conjunction(allowed_filters),
+            };
+            source.predicate = Some(predicate);
+        }
+        if !element_pruning_filters.is_empty() {
+            let mut existing: Vec<Arc<dyn PhysicalExpr>> = source
+                .element_pruning_predicate
+                .as_ref()
+                .map(|p| split_conjunction(p).into_iter().cloned().collect())
+                .unwrap_or_default();
+            for candidate in element_pruning_filters {
+                if !existing.iter().any(|e| e == &candidate) {
+                    existing.push(candidate);
+                }
             }
-            None => conjunction(allowed_filters),
-        };
-        source.predicate = Some(predicate);
+            source.element_pruning_predicate = Some(conjunction(existing));
+        }
         source = source.with_pushdown_filters(pushdown_filters);
         let source = Arc::new(source);
         // If pushdown_filters is false we tell our parents that they still have to handle the filters,
@@ -1082,6 +1136,11 @@ impl FileSource for ParquetSource {
         datafusion_physical_plan::apply_expression_roots(
             self.predicate
                 .iter()
+                .chain(
+                    self.bloom_filter_on_read()
+                        .then_some(self.element_pruning_predicate.as_ref())
+                        .flatten(),
+                )
                 .chain(self.projection.iter().map(|proj_expr| &proj_expr.expr)),
             f,
         )
@@ -1105,10 +1164,18 @@ impl FileSource for ParquetSource {
             .map(|pred| ctx.encode_expr(&pred))
             .transpose()?;
 
+        let element_pruning_predicate = self
+            .bloom_filter_on_read()
+            .then_some(self.element_pruning_predicate.as_ref())
+            .flatten()
+            .map(|pred| ctx.encode_expr(pred))
+            .transpose()?;
+
         let node = protobuf::ParquetScanExecNode {
             base_conf: Some(base.try_to_proto(ctx)?),
             predicate,
             parquet_options: Some(self.table_parquet_options().try_into()?),
+            element_pruning_predicate,
         };
         Ok(Some(protobuf::PhysicalPlanNode {
             physical_plan_type: Some(PhysicalPlanType::ParquetScan(node)),
@@ -1214,6 +1281,11 @@ impl ParquetSource {
         }
 
         let table_schema = FileScanConfig::parse_table_schema_from_proto(base_conf)?;
+        let element_pruning_predicate = scan
+            .element_pruning_predicate
+            .as_ref()
+            .map(|expr| ctx.decode_expr(expr, table_schema.table_schema().as_ref()))
+            .transpose()?;
         let object_store_url = match base_conf.object_store_url.is_empty() {
             false => ObjectStoreUrl::parse(&base_conf.object_store_url)?,
             true => ObjectStoreUrl::local_filesystem(),
@@ -1236,6 +1308,11 @@ impl ParquetSource {
 
         if let Some(predicate) = predicate {
             source = source.with_predicate(predicate);
+        }
+        if source.bloom_filter_on_read()
+            && let Some(element_pruning_predicate) = element_pruning_predicate
+        {
+            source.element_pruning_predicate = Some(element_pruning_predicate);
         }
         let base_config =
             FileScanConfig::try_from_proto(base_conf, ctx, Arc::new(source))?;
@@ -2212,11 +2289,152 @@ mod tests {
             .updated_node
             .expect("expected updated ParquetSource carrying map element predicates");
         let updated_parquet = updated.downcast_ref::<ParquetSource>().unwrap();
-        let pred_str = format!("{}", updated_parquet.predicate.as_ref().unwrap());
+        assert!(
+            updated_parquet.predicate.is_none(),
+            "PushedDown::No element conjuncts must not be placed into predicate"
+        );
+        let pred_str = format!(
+            "{}",
+            updated_parquet
+                .element_pruning_predicate
+                .as_ref()
+                .expect("expected element_pruning_predicate")
+        );
         assert!(pred_str.contains("map_keys"), "got: {pred_str}");
         assert!(!pred_str.contains("row_number"), "got: {pred_str}");
         assert!(!pred_str.contains("100"), "got: {pred_str}");
         assert!(!pred_str.contains("random"), "got: {pred_str}");
+
+        let explain = render_fmt_extra(updated_parquet, DisplayFormatType::Default);
+        assert!(
+            !explain.contains("predicate="),
+            "pure element pruning should not print predicate=, got: {explain}"
+        );
+        assert!(
+            !explain.contains("pruning_predicate="),
+            "pure element pruning should not print pruning_predicate=, got: {explain}"
+        );
+        assert!(
+            explain.contains("required_element_guarantees=["),
+            "expected required_element_guarantees in EXPLAIN, got: {explain}"
+        );
+    }
+
+    /// Helpers for the map element-pruning tests below.
+    mod element_pruning_helpers {
+        use super::*;
+        use arrow::datatypes::{DataType, Field, Fields, Schema};
+        pub(super) use datafusion_common::config::ConfigOptions;
+        pub(super) use datafusion_datasource::TableSchema;
+        use datafusion_expr::{Expr, col, lit as logical_lit};
+        use datafusion_functions_nested::expr_fn::{array_has, map_keys};
+        pub(super) use datafusion_physical_expr::planner::logical2physical;
+
+        pub(super) fn id_map_schema() -> SchemaRef {
+            let map_type = DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Utf8, true),
+                    ])),
+                    false,
+                )),
+                false,
+            );
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("m", map_type, true),
+            ]))
+        }
+
+        pub(super) fn map_has_key(key: &str) -> Expr {
+            array_has(map_keys(col("m")), logical_lit(key))
+        }
+
+        pub(super) fn applied_expressions(source: &ParquetSource) -> Vec<String> {
+            let mut visited = Vec::new();
+            source
+                .apply_expressions(&mut |expr| {
+                    visited.push(format!("{expr}"));
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            visited
+        }
+    }
+
+    #[test]
+    fn test_try_pushdown_filters_separates_pushed_and_element_pruning_predicates() {
+        use datafusion_expr::{col, lit as logical_lit};
+        use element_pruning_helpers::*;
+
+        let file_schema = id_map_schema();
+        let source = ParquetSource::new(TableSchema::from(Arc::clone(&file_schema)))
+            .with_pushdown_filters(true);
+
+        let filters = vec![
+            logical2physical(&col("id").gt(logical_lit(1i32)), &file_schema),
+            logical2physical(&map_has_key("k1"), &file_schema),
+        ];
+        let prop = source
+            .try_pushdown_filters(filters, &ConfigOptions::default())
+            .expect("try_pushdown_filters must not error");
+        assert!(matches!(
+            prop.filters.as_slice(),
+            [PushedDown::Yes, PushedDown::No]
+        ));
+
+        let updated = prop.updated_node.expect("expected updated ParquetSource");
+        let updated_parquet = updated.downcast_ref::<ParquetSource>().unwrap();
+        let pred_str = format!("{}", updated_parquet.predicate.as_ref().unwrap());
+        assert!(pred_str.contains("id@0 > 1"), "got: {pred_str}");
+        assert!(!pred_str.contains("map_keys"), "got: {pred_str}");
+
+        let elem_str = format!(
+            "{}",
+            updated_parquet.element_pruning_predicate.as_ref().unwrap()
+        );
+        assert!(elem_str.contains("map_keys"), "got: {elem_str}");
+        assert!(!elem_str.contains("id@0"), "got: {elem_str}");
+
+        // Second pushdown call appends to element_pruning_predicate without touching predicate.
+        let prop2 = updated_parquet
+            .try_pushdown_filters(
+                vec![logical2physical(&map_has_key("k2"), &file_schema)],
+                &ConfigOptions::default(),
+            )
+            .expect("second try_pushdown_filters must not error");
+        assert!(matches!(prop2.filters.as_slice(), [PushedDown::No]));
+        let updated2 = prop2.updated_node.unwrap();
+        let pq2 = updated2.downcast_ref::<ParquetSource>().unwrap();
+        assert_eq!(format!("{}", pq2.predicate.as_ref().unwrap()), pred_str);
+        let elem_str2 = format!("{}", pq2.element_pruning_predicate.as_ref().unwrap());
+        assert!(
+            elem_str2.contains("k1") && elem_str2.contains("k2"),
+            "got: {elem_str2}"
+        );
+
+        let explain = render_fmt_extra(pq2, DisplayFormatType::Default);
+        assert!(
+            explain.contains("predicate=id@0 > 1"),
+            "expected clean scalar predicate in EXPLAIN, got: {explain}"
+        );
+        assert!(
+            explain.contains("pruning_predicate="),
+            "expected pruning_predicate in EXPLAIN, got: {explain}"
+        );
+        assert!(
+            explain.contains(
+                "required_element_guarantees=[m[map_key] contains any (k1), m[map_key] contains any (k2)]"
+            ),
+            "expected both element guarantees in EXPLAIN, got: {explain}"
+        );
+
+        // apply_expressions visits both predicate and element_pruning_predicate.
+        let visited = applied_expressions(pq2);
+        assert!(visited.iter().any(|s| s.contains("id@0 > 1")));
+        assert!(visited.iter().any(|s| s.contains("map_keys")));
     }
 
     #[test]
@@ -2263,6 +2481,167 @@ mod tests {
         assert!(
             prop.updated_node.is_none(),
             "expected no scan predicate when bloom_filter_on_read is disabled"
+        );
+    }
+
+    #[test]
+    fn test_try_pushdown_filters_element_pruning_idempotent() {
+        use element_pruning_helpers::*;
+
+        let file_schema = id_map_schema();
+        let source = ParquetSource::new(TableSchema::from(Arc::clone(&file_schema)))
+            .with_pushdown_filters(true);
+
+        let filter = logical2physical(&map_has_key("k1"), &file_schema);
+
+        let prop1 = source
+            .try_pushdown_filters(vec![Arc::clone(&filter)], &ConfigOptions::default())
+            .expect("first pushdown must succeed");
+        let pq1 = prop1
+            .updated_node
+            .unwrap()
+            .downcast_ref::<ParquetSource>()
+            .unwrap()
+            .clone();
+        let elem1 = pq1
+            .element_pruning_predicate
+            .as_ref()
+            .expect("expected element_pruning_predicate after first pushdown");
+        assert_eq!(split_conjunction(elem1).len(), 1);
+
+        // Resubmitting the exact same map predicate must be idempotent (no `p AND p`).
+        let prop2 = pq1
+            .try_pushdown_filters(vec![filter], &ConfigOptions::default())
+            .expect("second pushdown must succeed");
+        let pq2 = prop2
+            .updated_node
+            .unwrap()
+            .downcast_ref::<ParquetSource>()
+            .unwrap()
+            .clone();
+        let elem2 = pq2
+            .element_pruning_predicate
+            .as_ref()
+            .expect("expected element_pruning_predicate after second pushdown");
+        assert_eq!(
+            split_conjunction(elem2).len(),
+            1,
+            "repeated pushdown must not duplicate conjuncts: {elem2}"
+        );
+        assert_eq!(elem1, elem2);
+    }
+
+    #[test]
+    fn test_file_scan_config_statistics_downgraded_for_pure_map_element_pruning() {
+        use datafusion_common::Statistics;
+        use datafusion_common::stats::Precision;
+        use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+        use datafusion_execution::object_store::ObjectStoreUrl;
+        use element_pruning_helpers::*;
+
+        let file_schema = id_map_schema();
+        let source = ParquetSource::new(TableSchema::from(Arc::clone(&file_schema)))
+            .with_pushdown_filters(true)
+            .with_bloom_filter_on_read(true);
+
+        let filter = logical2physical(&map_has_key("k"), &file_schema);
+        let prop = source
+            .try_pushdown_filters(vec![filter], &ConfigOptions::default())
+            .unwrap();
+        let updated = prop.updated_node.unwrap();
+        let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+        assert!(pq_src.filter().is_none());
+        assert!(pq_src.element_pruning_predicate.is_some());
+        assert!(pq_src.can_prune_rows());
+
+        let scan_statistics = |src: Arc<dyn FileSource>, rows: usize, bytes: usize| {
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), src)
+                .with_statistics(Statistics {
+                    num_rows: Precision::Exact(rows),
+                    total_byte_size: Precision::Exact(bytes),
+                    column_statistics: Statistics::unknown_column(&file_schema),
+                })
+                .build()
+                .statistics()
+        };
+
+        assert_eq!(
+            scan_statistics(Arc::clone(&updated), 8, 256).num_rows,
+            Precision::Inexact(8),
+            "pure-map Bloom scan must downgrade Exact statistics to Inexact"
+        );
+
+        // Exact(0) remains Exact(0) even when pruning filters are present.
+        assert_eq!(
+            scan_statistics(Arc::clone(&updated), 0, 0).num_rows,
+            Precision::Exact(0)
+        );
+
+        // Disabling bloom_filter_on_read stops row pruning, preserving Exact(8).
+        let disabled = Arc::new(pq_src.clone().with_bloom_filter_on_read(false));
+        assert!(!disabled.can_prune_rows());
+        assert_eq!(
+            scan_statistics(disabled as Arc<dyn FileSource>, 8, 256).num_rows,
+            Precision::Exact(8)
+        );
+    }
+
+    #[test]
+    fn test_disabling_bloom_filter_on_read_after_pushdown_clears_and_hides_element_predicate()
+     {
+        use datafusion_common::config::TableParquetOptions;
+        use element_pruning_helpers::*;
+
+        let file_schema = id_map_schema();
+        let source = ParquetSource::new(TableSchema::from(Arc::clone(&file_schema)))
+            .with_pushdown_filters(true)
+            .with_bloom_filter_on_read(true);
+
+        let filter = logical2physical(&map_has_key("k"), &file_schema);
+        let prop = source
+            .try_pushdown_filters(vec![filter], &ConfigOptions::default())
+            .unwrap();
+        let pq_src = prop
+            .updated_node
+            .unwrap()
+            .downcast_ref::<ParquetSource>()
+            .unwrap()
+            .clone();
+        assert!(pq_src.element_pruning_predicate.is_some());
+        assert!(
+            render_fmt_extra(&pq_src, DisplayFormatType::Default)
+                .contains("required_element_guarantees=[")
+        );
+
+        // 1. Disabling via with_bloom_filter_on_read(false) clears the hint and EXPLAIN output.
+        let disabled = pq_src.clone().with_bloom_filter_on_read(false);
+        assert!(disabled.element_pruning_predicate.is_none());
+        assert!(!disabled.can_prune_rows());
+        assert!(
+            !render_fmt_extra(&disabled, DisplayFormatType::Default)
+                .contains("required_element_guarantees=[")
+        );
+
+        // 2. Disabling via with_table_parquet_options also clears the hint.
+        let mut opts = TableParquetOptions::default();
+        opts.global.bloom_filter_on_read = false;
+        let disabled_opts = pq_src.clone().with_table_parquet_options(opts);
+        assert!(disabled_opts.element_pruning_predicate.is_none());
+        assert!(!disabled_opts.can_prune_rows());
+
+        // 3. Even if options are mutated directly while the field remains Some,
+        // fmt_extra, can_prune_rows, and apply_expressions remain gated on bloom_filter_on_read.
+        let mut mutated = pq_src;
+        mutated.table_parquet_options.global.bloom_filter_on_read = false;
+        assert!(!mutated.can_prune_rows());
+        assert!(
+            !render_fmt_extra(&mutated, DisplayFormatType::Default)
+                .contains("required_element_guarantees=[")
+        );
+        let visited = applied_expressions(&mutated);
+        assert!(
+            !visited.iter().any(|s| s.contains("map_keys")),
+            "apply_expressions must not expose gated element_pruning_predicate: {visited:?}"
         );
     }
 }

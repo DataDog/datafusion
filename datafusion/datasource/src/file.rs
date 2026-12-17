@@ -182,6 +182,17 @@ pub trait FileSource: Any + Send + Sync {
         None
     }
 
+    /// Returns `true` if this source can discard rows or row groups during the
+    /// scan, either via [`Self::filter`] or via a pruning-only filter (such as
+    /// a row-group Bloom filter predicate).
+    ///
+    /// Used by [`FileScanConfig::statistics`] to downgrade exact scan
+    /// statistics to inexact when the scan may emit fewer rows than the input
+    /// files contain.
+    fn can_prune_rows(&self) -> bool {
+        self.filter().is_some()
+    }
+
     /// Return the projection that will be applied to the output stream on top
     /// of [`Self::table_schema`].
     ///

@@ -2673,4 +2673,228 @@ mod element_bloom_pruning {
             (vec![0], 0, 3)
         );
     }
+
+    async fn ctx_with_page_index(file: &NamedTempFile, table: &str) -> SessionContext {
+        let mut cfg = SessionConfig::new();
+        cfg.options_mut().execution.parquet.enable_page_index = true;
+        cfg.options_mut().execution.parquet.bloom_filter_on_read = true;
+        cfg.options_mut().execution.parquet.pushdown_filters = true;
+        let ctx = SessionContext::new_with_config(cfg);
+        ctx.register_parquet(
+            table,
+            file.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await
+        .unwrap();
+        ctx
+    }
+
+    async fn exec_sql_plan(
+        ctx: &SessionContext,
+        sql: &str,
+    ) -> (Arc<dyn datafusion::physical_plan::ExecutionPlan>, Vec<i32>) {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort();
+        (plan, ids)
+    }
+
+    fn inspect_plan_metrics(
+        plan: &dyn datafusion::physical_plan::ExecutionPlan,
+    ) -> (usize, usize, usize, usize) {
+        let (mut fully_matched, mut page_skipped, mut bf_pruned, mut bf_matched) =
+            (0, 0, 0, 0);
+        for m in MetricsFinder::find_metrics(plan).unwrap().iter() {
+            match m.value() {
+                MetricValue::PruningMetrics {
+                    name,
+                    pruning_metrics,
+                } if name == "row_groups_pruned_statistics" => {
+                    fully_matched += pruning_metrics.fully_matched();
+                }
+                MetricValue::PruningMetrics {
+                    name,
+                    pruning_metrics,
+                } if name == "row_groups_pruned_bloom_filter" => {
+                    bf_pruned += pruning_metrics.pruned();
+                    bf_matched += pruning_metrics.matched();
+                }
+                MetricValue::Count { name, count }
+                    if name == "page_index_load_skipped" =>
+                {
+                    page_skipped += count.value();
+                }
+                _ => {}
+            }
+        }
+        (fully_matched, page_skipped, bf_pruned, bf_matched)
+    }
+
+    #[tokio::test]
+    async fn test_element_bloom_mixed_scalar_map_fully_matched_and_list_soundness() {
+        use datafusion::physical_plan::displayable;
+
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Utf8, true),
+            ])),
+            false,
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "attrs",
+                DataType::Map(Arc::clone(&entries_field), false),
+                true,
+            ),
+        ]));
+        let rg0 = map_batch(
+            &schema,
+            &entries_field,
+            &[
+                (10, &[("other", "v0")]),
+                (11, &[("other", "v1")]),
+                (12, &[("other", "v2")]),
+                (13, &[("other", "v3")]),
+            ],
+        );
+        let rg1 = map_batch(
+            &schema,
+            &entries_field,
+            &[
+                (20, &[("k", "v0")]),
+                (21, &[("miss", "v1")]),
+                (22, &[("k", "v2")]),
+                (23, &[("miss", "v3")]),
+            ],
+        );
+
+        for with_bloom in [false, true] {
+            let kp = col_path(&["attrs", "entries", "key"]);
+            let mut b = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(4))
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2);
+            if with_bloom {
+                b = b
+                    .set_column_bloom_filter_enabled(kp.clone(), true)
+                    .set_column_bloom_filter_fpp(kp, 0.001);
+            }
+            let file = write_parquet(
+                Arc::clone(&schema),
+                &[rg0.clone(), rg1.clone()],
+                b.build(),
+                false,
+            );
+            let ctx = ctx_with_page_index(&file, "t").await;
+
+            // Mixed scalar + map predicate: both RGs have min(id) > 1 -> fully_matched,
+            // PageIndex skipped, parent FilterExec filters map rows accurately.
+            let (plan, ids) = exec_sql_plan(
+                &ctx,
+                "SELECT id FROM t WHERE id > 1 AND array_has(map_keys(attrs), 'k')",
+            )
+            .await;
+            let plan_str = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(
+                plan_str.contains(
+                    "required_element_guarantees=[attrs[map_key] contains any (k)]"
+                ),
+                "expected required_element_guarantees in plan:\n{plan_str}"
+            );
+            assert_eq!(ids, vec![20, 22], "with_bloom={with_bloom}");
+
+            let (fully_matched, page_skipped, bf_pruned, bf_matched) =
+                inspect_plan_metrics(plan.as_ref());
+            assert_eq!(fully_matched, 2, "with_bloom={with_bloom}");
+            assert_eq!(page_skipped, 1, "with_bloom={with_bloom}");
+            if with_bloom {
+                assert_eq!((bf_pruned, bf_matched), (1, 1));
+            } else {
+                assert_eq!((bf_pruned, bf_matched), (0, 2));
+            }
+
+            // Pure map predicate: EXPLAIN still prints required_element_guarantees,
+            // Bloom filter prunes RG 0 when present, and exact rows returned.
+            let (pure_plan, pure_ids) = exec_sql_plan(
+                &ctx,
+                "SELECT id FROM t WHERE array_has(map_keys(attrs), 'k')",
+            )
+            .await;
+            let pure_plan_str = displayable(pure_plan.as_ref()).indent(true).to_string();
+            assert!(
+                pure_plan_str.contains(
+                    "required_element_guarantees=[attrs[map_key] contains any (k)]"
+                ),
+                "expected required_element_guarantees for pure map query:\n{pure_plan_str}"
+            );
+            assert_eq!(pure_ids, vec![20, 22], "pure map with_bloom={with_bloom}");
+            let (_, _, pure_pruned, pure_matched) =
+                inspect_plan_metrics(pure_plan.as_ref());
+            if with_bloom {
+                assert_eq!((pure_pruned, pure_matched), (1, 1));
+            } else {
+                assert_eq!((pure_pruned, pure_matched), (0, 2));
+            }
+        }
+
+        // Soundness: PushedDown::Yes list predicate with pushdown_filters = true must NOT
+        // mark a min(id) > 1 row group as fully_matched, so RowFilter still filters rows.
+        let item = Arc::new(Field::new("item", DataType::Utf8, true));
+        let list_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("tags", DataType::List(Arc::clone(&item)), true),
+        ]));
+        let list_batch = RecordBatch::try_new(
+            Arc::clone(&list_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 11, 12, 13])),
+                Arc::new(ListArray::new(
+                    Arc::clone(&item),
+                    OffsetBuffer::from_lengths([1, 1, 1, 1]),
+                    Arc::new(StringArray::from(vec!["x", "y", "x", "z"])),
+                    None,
+                )),
+            ],
+        )
+        .unwrap();
+        let list_props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(2)
+            .build();
+        let list_file = write_parquet(list_schema, &[list_batch], list_props, false);
+        let ctx = ctx_with_page_index(&list_file, "t_list").await;
+
+        let (plan, ids) = exec_sql_plan(
+            &ctx,
+            "SELECT id FROM t_list WHERE id > 1 AND array_has(tags, 'x')",
+        )
+        .await;
+        assert_eq!(ids, vec![10, 12]);
+        let (fully_matched, page_skipped, _, _) = inspect_plan_metrics(plan.as_ref());
+        assert_eq!(fully_matched, 0);
+        assert_eq!(page_skipped, 0);
+    }
 }
