@@ -6388,5 +6388,82 @@ mod test {
                 "expected num_predicate_creation_errors to record the factory failure"
             );
         }
+
+        #[tokio::test]
+        async fn map_bloom_pruning_partially_matched_group_skips_page_index() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let (ef, entries_field, schema) = id_map_schema();
+
+            // RG 0: partially matched for `id > 1` (ids span [-5, 10]), map key "other" -> pruned by Map Bloom.
+            // RG 1: fully matched for `id > 1` (all ids in [20, 23]), map key "k" -> survives Map Bloom.
+            let props = bloom_writer_builder(4, &[MAP_KEY_PATH])
+                .set_data_page_row_count_limit(2)
+                .set_write_batch_size(2)
+                .build();
+            let path = "map_bloom_removes_partial_rg.parquet";
+            let file = write_partitioned(
+                &store,
+                path,
+                vec![
+                    id_map_batch(&schema, &ef, &entries_field, &[-5, 0, 5, 10], "other"),
+                    id_map_batch(&schema, &ef, &entries_field, &[20, 21, 22, 23], "k"),
+                ],
+                Some(props),
+            )
+            .await;
+
+            let footer_only_metadata =
+                read_parquet_metadata_from_store(&store, path, PageIndexPolicy::Skip)
+                    .await;
+            let page_index_spans = page_index_byte_spans(&footer_only_metadata);
+            let bloom_spans = bloom_filter_byte_spans(&footer_only_metadata);
+            assert!(
+                !page_index_spans.is_empty(),
+                "fixture must write page indexes"
+            );
+            assert!(
+                !bloom_spans.is_empty(),
+                "fixture must write map key bloom filters"
+            );
+
+            let (factory, io) = recording_factory(&store, footer_only_metadata);
+
+            let src = ParquetSource::new(TableSchema::from(Arc::clone(&schema)))
+                .with_pushdown_filters(true)
+                .with_enable_page_index(true)
+                .with_bloom_filter_on_read(true)
+                .with_parquet_file_reader_factory(factory);
+            let filters = vec![
+                logical2physical(&col("id").gt(lit(1i32)), schema.as_ref()),
+                map_has_key(schema.as_ref(), "k"),
+            ];
+            let prop = src.try_pushdown_filters(filters, &pushdown_cfg()).unwrap();
+            assert!(matches!(
+                prop.filters.as_slice(),
+                [PushedDown::Yes, PushedDown::No]
+            ));
+
+            let updated = prop.updated_node.unwrap();
+            let pq_src = updated.downcast_ref::<ParquetSource>().unwrap();
+            let metrics = pq_src.metrics().clone();
+            let morsel = pq_src
+                .create_morselizer(&FileSourceArgs::new(Arc::clone(&store), 1024), 0)
+                .unwrap();
+            let rows = scan_rows(morsel.as_ref(), file).await;
+
+            assert_eq!(rows, 4);
+            assert!(
+                io.count_overlapping(&bloom_spans) > 0,
+                "map key bloom filters must be read"
+            );
+            assert_eq!(
+                io.count_overlapping(&page_index_spans),
+                0,
+                "page index must not be read once map bloom removes the only partially matched row group"
+            );
+            assert_eq!(stats_fully_matched(&metrics), 1);
+            assert_eq!(bloom_metrics(&metrics), vec![(1, 1)]);
+            assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 1);
+        }
     }
 }
