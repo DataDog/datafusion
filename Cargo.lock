@@ -1747,6 +1747,7 @@ dependencies = [
  "datafusion-physical-plan",
  "datafusion-session",
  "datafusion-sql",
+ "datasketches",
  "doc-comment",
  "env_logger",
  "flate2",

@@ -91,7 +91,7 @@ sha2 = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
 
 [target.'cfg(target_endian = "little")'.dependencies]
-datasketches = { version = "0.7.1", default-features = false, features = ["bloom"] }
+datasketches = { workspace = true }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
