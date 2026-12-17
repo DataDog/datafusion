@@ -373,7 +373,8 @@ impl ParquetSource {
         self
     }
 
-    /// Set predicate information.
+    /// Replaces the scan predicate. Any pruning-only element predicate collected
+    /// by [`Self::try_pushdown_filters`] is cleared.
     ///
     /// Predicates referencing virtual columns must go through
     /// [`Self::try_pushdown_filters`]. Passing them here with pushdown
