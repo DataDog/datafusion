@@ -462,11 +462,33 @@ impl RowGroupAccessPlanFilter {
         metrics: &ParquetMetricSet,
         row_group_bloom_filters: &[BloomFilterStatistics],
     ) {
+        assert_eq!(row_group_bloom_filters.len(), self.access_plan.len());
+        self.prune_subset_by_bloom_filters_all(
+            predicates,
+            metrics,
+            row_group_bloom_filters.iter().enumerate(),
+        );
+        metrics
+            .row_groups_pruned_bloom_filter
+            .add_matched(self.remaining_row_group_count());
+    }
+
+    /// Evaluate loaded bloom filters for a subset of currently surviving row
+    /// groups against all provided [`PruningPredicate`] conjuncts.
+    ///
+    /// A row group is skipped as soon as any predicate proves it cannot contain
+    /// matching rows. Does not record `matched` counts so multi-pass Bloom
+    /// pruning can record `matched` once after all passes complete.
+    pub(crate) fn prune_subset_by_bloom_filters_all<'a>(
+        &mut self,
+        predicates: &[&PruningPredicate],
+        metrics: &ParquetMetricSet,
+        row_group_bloom_filters: impl IntoIterator<Item = (usize, &'a BloomFilterStatistics)>,
+    ) {
         // scoped timer updates on drop
         let _timer_guard = metrics.bloom_filter_eval_time.timer();
 
-        assert_eq!(row_group_bloom_filters.len(), self.access_plan.len());
-        for (idx, stats) in row_group_bloom_filters.iter().enumerate() {
+        for (idx, stats) in row_group_bloom_filters {
             if !self.access_plan.should_scan(idx) {
                 continue;
             }
@@ -491,9 +513,7 @@ impl RowGroupAccessPlanFilter {
 
             if prune_group {
                 metrics.row_groups_pruned_bloom_filter.add_pruned(1);
-                self.access_plan.skip(idx)
-            } else {
-                metrics.row_groups_pruned_bloom_filter.add_matched(1);
+                self.access_plan.skip(idx);
             }
         }
     }

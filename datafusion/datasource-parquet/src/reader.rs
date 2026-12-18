@@ -246,8 +246,23 @@ impl AsyncFileReader for ParquetFileReader {
     where
         Self: Send,
     {
-        let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        self.file_metrics.add_bytes_scanned(total as usize);
+        if let Err(err) = validate_ranges(&ranges) {
+            return futures::future::ready(Err(err)).boxed();
+        }
+        // Rejecting invalid ranges and logical-total `usize` overflow before
+        // mutating metrics or issuing fetches prevents wrapping (e.g.
+        // `[0..u64::MAX, 0..1]` from a nonzero starting count).
+        let Some(total) = ranges.iter().try_fold(0usize, |acc, r| {
+            usize::try_from(r.end - r.start)
+                .ok()
+                .and_then(|n| acc.checked_add(n))
+        }) else {
+            return futures::future::ready(Err(ParquetError::General(
+                "Total requested byte range length overflows usize".to_string(),
+            )))
+            .boxed();
+        };
+        self.file_metrics.add_bytes_scanned(total);
         async move {
             self.store
                 .get_ranges(&self.partitioned_file.object_meta.location, &ranges)
@@ -328,5 +343,186 @@ impl FileMetadata for CachedParquetMetaData {
         let page_index =
             self.0.column_index().is_some() && self.0.offset_index().is_some();
         HashMap::from([("page_index".to_owned(), page_index.to_string())])
+    }
+}
+
+fn validate_ranges(ranges: &[Range<u64>]) -> parquet::errors::Result<()> {
+    for range in ranges {
+        if range.start > range.end {
+            return Err(ParquetError::General(format!(
+                "Invalid byte range: start ({}) > end ({})",
+                range.start, range.end
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use std::fmt;
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct RecordingRangeStore {
+        inner: Arc<InMemory>,
+        recorded_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    impl RecordingRangeStore {
+        fn new(inner: Arc<InMemory>) -> (Self, Arc<Mutex<Vec<Range<u64>>>>) {
+            let recorded_ranges = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    recorded_ranges: Arc::clone(&recorded_ranges),
+                },
+                recorded_ranges,
+            )
+        }
+    }
+
+    impl fmt::Display for RecordingRangeStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&self.inner, f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RecordingRangeStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if let Some(object_store::GetRange::Bounded(ref range)) = options.range {
+                self.recorded_ranges.lock().unwrap().push(range.clone());
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_byte_ranges_validates_before_metrics_and_rejects_overflow() {
+        let inner = Arc::new(InMemory::new());
+        let path = Path::from("metrics_safety.parquet");
+        inner
+            .put(&path, Bytes::from(vec![7u8; 64]).into())
+            .await
+            .unwrap();
+        let (recording_store, recorded_ranges) = RecordingRangeStore::new(inner);
+        let store: Arc<dyn ObjectStore> = Arc::new(recording_store);
+
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let file_metrics =
+            ParquetMetricSet::new(0, "metrics_safety.parquet", &metrics_set);
+        let file = PartitionedFile::new("metrics_safety.parquet".to_string(), 64);
+        let mut reader = ParquetFileReader::new(file_metrics, store, file);
+
+        // Start from a nonzero bytes_scanned count with a valid 1-byte read.
+        let first_range = 0..1;
+        let initial = reader
+            .get_byte_ranges(vec![first_range.clone()])
+            .await
+            .expect("initial 0..1 read must succeed");
+        assert_eq!(initial, vec![Bytes::from_static(&[7u8])]);
+        assert_eq!(reader.file_metrics().bytes_scanned.value(), 1);
+        assert_eq!(reader.file_metrics().scan_efficiency_ratio.part(), 1);
+        assert_eq!(
+            recorded_ranges.lock().unwrap().as_slice(),
+            std::slice::from_ref(&first_range)
+        );
+
+        // Inverted range must return Err without mutating metrics or hitting store.
+        let inverted = Range { start: 30, end: 10 };
+        let err = reader
+            .get_byte_ranges(vec![0..10, inverted])
+            .await
+            .expect_err("inverted range must return Err");
+        assert!(matches!(err, ParquetError::General(_)));
+        assert_eq!(
+            reader.file_metrics().bytes_scanned.value(),
+            1,
+            "bytes_scanned must not be updated when range validation fails"
+        );
+        assert_eq!(reader.file_metrics().scan_efficiency_ratio.part(), 1);
+        assert_eq!(
+            recorded_ranges.lock().unwrap().as_slice(),
+            std::slice::from_ref(&first_range)
+        );
+
+        // Overflowing logical sum [0..u64::MAX, 0..1] must return Err cleanly
+        // without mutating bytes_scanned (must stay 1, never wrap to 0) or
+        // issuing backing store requests.
+        let overflow_err = reader
+            .get_byte_ranges(vec![0..u64::MAX, 0..1])
+            .await
+            .expect_err("overflowing logical total must return Err");
+        assert!(
+            matches!(overflow_err, ParquetError::General(_)),
+            "expected ParquetError::General, got: {overflow_err:?}"
+        );
+        assert_eq!(
+            reader.file_metrics().bytes_scanned.value(),
+            1,
+            "bytes_scanned must remain 1 and never wrap on logical total overflow"
+        );
+        assert_eq!(reader.file_metrics().scan_efficiency_ratio.part(), 1);
+        assert_eq!(
+            recorded_ranges.lock().unwrap().as_slice(),
+            std::slice::from_ref(&first_range)
+        );
     }
 }

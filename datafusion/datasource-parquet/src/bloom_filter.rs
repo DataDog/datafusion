@@ -126,6 +126,7 @@ impl BloomFilterStatistics {
 
     /// Add a Bloom filter for a nested element leaf identified by `target`
     /// and its Parquet physical leaf `column_idx`.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn insert_element(
         &mut self,
         target: ElementTarget,
@@ -133,11 +134,25 @@ impl BloomFilterStatistics {
         sbbf: Sbbf,
         encoding: ElementLeafEncoding,
     ) {
-        if sbbf.num_blocks() == 0 {
+        self.insert_element_bindings(column_idx, sbbf, &[(target, encoding)]);
+    }
+
+    /// Add a Bloom filter for a nested element leaf `column_idx` and expose it
+    /// to every resolved `(target, encoding)` binding targeting that leaf.
+    pub(crate) fn insert_element_bindings(
+        &mut self,
+        column_idx: usize,
+        sbbf: Sbbf,
+        bindings: &[(ElementTarget, ElementLeafEncoding)],
+    ) {
+        if sbbf.num_blocks() == 0 || bindings.is_empty() {
             return;
         }
         self.leaf_sbbf.insert(column_idx, sbbf);
-        self.element_leaves.insert(target, (column_idx, encoding));
+        for (target, encoding) in bindings {
+            self.element_leaves
+                .insert(target.clone(), (column_idx, *encoding));
+        }
     }
 
     /// Helper function for checking if [`Sbbf`] filter contains [`ScalarValue`].
