@@ -187,6 +187,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "parking_lot", "fs"] 
 [package.metadata.cargo-machete]
 ignored = ["datafusion-doc", "datafusion-macros", "dashmap"]
 
+[target.'cfg(target_endian = "little")'.dev-dependencies]
+datasketches = { workspace = true }
+
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
 nix = { version = "0.31.3", features = ["fs"] }
 

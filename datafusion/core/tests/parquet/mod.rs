@@ -67,6 +67,87 @@ fn init() {
     let _ = env_logger::try_init();
 }
 
+#[cfg(all(feature = "sql", target_endian = "little"))]
+#[tokio::test]
+async fn query_datasketches_bloom_filter_column() -> datafusion::error::Result<()> {
+    use datasketches::bloom::BloomFilterBuilder;
+
+    let mut first = BloomFilterBuilder::with_size(256, 6)
+        .seed(9001)
+        .build()
+        .expect("valid Bloom filter size");
+    first.insert(i64::MIN);
+    let first = first.serialize();
+
+    let mut second = BloomFilterBuilder::with_size(256, 6)
+        .seed(9001)
+        .build()
+        .expect("valid Bloom filter size");
+    second.insert(i64::MAX);
+    let second = second.serialize();
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            "row_id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+        ),
+        (
+            "filter_bytes",
+            Arc::new(BinaryArray::from(vec![
+                Some(first.as_slice()),
+                Some(second.as_slice()),
+                None,
+                Some(first.as_slice()),
+            ])),
+        ),
+        (
+            "probe_key",
+            Arc::new(Int64Array::from(vec![
+                Some(i64::MIN),
+                Some(i64::MIN),
+                Some(i64::MIN),
+                None,
+            ])),
+        ),
+    ])?;
+
+    let mut file = tempfile::Builder::new().suffix(".parquet").tempfile()?;
+    let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+
+    let ctx = SessionContext::new();
+    ctx.register_parquet(
+        "filters",
+        file.path().to_str().unwrap(),
+        ParquetReadOptions::default(),
+    )
+    .await?;
+    let results = ctx
+        .sql(
+            "SELECT row_id, datasketches_bloom_v1_might_contain(filter_bytes, probe_key) AS present
+             FROM filters ORDER BY row_id",
+        )
+        .await?
+        .collect()
+        .await?;
+
+    datafusion_common::assert_batches_eq!(
+        [
+            "+--------+---------+",
+            "| row_id | present |",
+            "+--------+---------+",
+            "| 1      | true    |",
+            "| 2      | false   |",
+            "| 3      |         |",
+            "| 4      |         |",
+            "+--------+---------+",
+        ],
+        &results
+    );
+    Ok(())
+}
+
 // ----------------------
 // Begin test fixture
 // ----------------------
