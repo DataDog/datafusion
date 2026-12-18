@@ -1500,6 +1500,17 @@ impl RowGroupsPrunedParquetOpen {
                     continue;
                 }
                 if has_file_decryption {
+                    // Decryption routes Bloom reads through the fallback reader,
+                    // which trusts the footer length for sized filters instead
+                    // of validating the complete payload. A length that omits
+                    // the last 32-byte block of a multi-block nested List/Map
+                    // filter still decodes into a shorter, nonempty SBBF whose
+                    // block selection can probe a present element negative, so
+                    // nested candidates fail open until that path validates
+                    // both the byte range and the full payload.
+                    if !candidate.element_bindings.is_empty() {
+                        continue;
+                    }
                     fallback_rgs.push(rg_idx);
                     continue;
                 }
@@ -2453,6 +2464,8 @@ mod test {
         limit: Option<usize>,
         predicate: Option<Arc<dyn PhysicalExpr>>,
         element_pruning_predicate: Option<Arc<dyn PhysicalExpr>>,
+        #[cfg(feature = "parquet_encryption")]
+        file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
         metadata_size_hint: Option<usize>,
         metrics: ExecutionPlanMetricsSet,
         metrics_cardinality: MetricsCardinality,
@@ -2667,6 +2680,8 @@ mod test {
                 limit: None,
                 predicate: None,
                 element_pruning_predicate: None,
+                #[cfg(feature = "parquet_encryption")]
+                file_decryption_properties: None,
                 metadata_size_hint: None,
                 metrics: ExecutionPlanMetricsSet::new(),
                 metrics_cardinality: MetricsCardinality::Compact,
@@ -2737,6 +2752,17 @@ mod test {
             predicate: Arc<dyn PhysicalExpr>,
         ) -> Self {
             self.element_pruning_predicate = Some(predicate);
+            self
+        }
+
+        /// Set file decryption properties (requires the `parquet_encryption`
+        /// feature).
+        #[cfg(feature = "parquet_encryption")]
+        fn with_file_decryption_properties(
+            mut self,
+            file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
+        ) -> Self {
+            self.file_decryption_properties = file_decryption_properties;
             self
         }
 
@@ -2882,7 +2908,7 @@ mod test {
                 // needs a non-default value here.
                 coerce_int96_tz: None,
                 #[cfg(feature = "parquet_encryption")]
-                file_decryption_properties: None,
+                file_decryption_properties: self.file_decryption_properties,
                 expr_adapter_factory: Arc::new(DefaultPhysicalExprAdapterFactory),
                 #[cfg(feature = "parquet_encryption")]
                 encryption_factory: None,
@@ -7049,6 +7075,8 @@ mod test {
     mod element_bloom_tests {
         use super::*;
         use crate::source::ParquetSource;
+        #[cfg(feature = "parquet_encryption")]
+        use arrow::array::Int64Array;
         use arrow::array::{
             ArrayRef, Float64Array, Int32Array, ListArray, MapArray, StringArray,
             StructArray,
@@ -7239,6 +7267,144 @@ mod test {
                 assert_eq!(ids, vec![1]);
                 assert_eq!(bloom_metrics(&m), vec![(2, 1)]);
             }
+        }
+
+        /// Regression: with file decryption active, sized nested List/Map
+        /// Bloom filters are routed to the fallback reader, which trusts the
+        /// footer length for sized filters instead of validating the complete
+        /// payload. A footer length that omits the last 32-byte block of a
+        /// multi-block filter decodes into a shorter, nonempty SBBF whose
+        /// block selection probes a present element negative, which pruned the
+        /// matching row group. Nested candidates must fail open under
+        /// decryption instead.
+        #[cfg(feature = "parquet_encryption")]
+        #[tokio::test]
+        async fn encrypted_truncated_nested_bloom_length_fails_open() {
+            use datafusion_common::encryption::FileDecryptionProperties;
+            use parquet::bloom_filter::Sbbf;
+
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let path = "encrypted_truncated_nested_bloom.parquet";
+            // 1024 distinct elements force a multi-block SBBF at fpp 0.001;
+            // the explicit ndv overrides the default that is otherwise sized
+            // from `max_row_group_row_count` (= 1 row here).
+            let values: Vec<i64> = (0..1024).collect();
+            let (schema, file) = write_list(
+                &store,
+                path,
+                DataType::Int64,
+                vec![Arc::new(Int64Array::from(values.clone()))],
+                Some(1024),
+            )
+            .await;
+
+            let footer_only_metadata =
+                read_parquet_metadata_from_store(&store, path, PageIndexPolicy::Skip)
+                    .await;
+            // Physical leaf 1 is `tags.list.item`.
+            let spans = column_bloom_filter_spans(&footer_only_metadata, 1);
+            assert_eq!(spans.len(), 1, "single row group must have one bloom span");
+            let span = spans[0].clone();
+
+            // Decode the complete filter from the intact file bytes, then derive
+            // the shorter, nonempty SBBF that the decryption fallback reader
+            // builds when the footer length omits the last 32-byte block.
+            let raw = store
+                .get(&Path::from(path))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let full = Sbbf::from_bytes(&raw[(span.start as usize)..(span.end as usize)])
+                .expect("complete bloom filter must decode");
+            assert!(full.num_blocks() >= 2, "fixture must be multi-block");
+            let header_len = (span.end - span.start) as usize - full.num_blocks() * 32;
+            let truncated = Sbbf::new(
+                &raw[(span.start as usize + header_len)..(span.end as usize - 32)],
+            );
+            assert!(
+                truncated.num_blocks() >= 1,
+                "truncated footer length must still yield a nonempty filter"
+            );
+
+            // Pick a needle that is present in the complete filter but probes
+            // negative in the truncated one: that false negative is what used to
+            // prune the matching row group.
+            let needle = values
+                .iter()
+                .copied()
+                .find(|v| full.check(v) && !truncated.check(v))
+                .expect("multi-block fixture must contain a block-shifting needle");
+
+            // Rewrite the cached footer length to omit the last 32-byte block.
+            let true_length = i32::try_from(span.end - span.start).unwrap();
+            let truncated_metadata =
+                rewrite_column_meta(&footer_only_metadata, |_, col_idx, cb| {
+                    if col_idx == 1 {
+                        cb.set_bloom_filter_length(Some(true_length - 32))
+                    } else {
+                        cb
+                    }
+                });
+
+            let (factory, io) = recording_factory(&store, truncated_metadata);
+            let metrics = ExecutionPlanMetricsSet::new();
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_predicate(logical2physical(
+                    &array_has(col("tags"), lit(needle)),
+                    schema.as_ref(),
+                ))
+                .with_enable_bloom_filter(true)
+                .with_file_decryption_properties(Some(
+                    FileDecryptionProperties::builder(vec![0u8; 16])
+                        .build()
+                        .unwrap(),
+                ))
+                .with_metrics(metrics.clone())
+                .with_parquet_file_reader_factory(factory)
+                .build();
+
+            let batches: Vec<RecordBatch> = open_file(&morselizer, file)
+                .await
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+                .await;
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<i32>>()
+                })
+                .collect();
+
+            assert_eq!(
+                ids,
+                vec![0],
+                "the row group containing the needle must survive nested bloom \
+                 pruning under decryption"
+            );
+            assert_eq!(bloom_metrics(&metrics), vec![(0, 1)]);
+            assert_eq!(
+                io.count_overlapping(&spans),
+                0,
+                "nested candidates must not read bloom bytes under decryption"
+            );
+            assert_eq!(
+                io.create_reader_calls(),
+                1,
+                "nested candidates must not allocate the fallback reader under \
+                 decryption"
+            );
         }
 
         #[tokio::test]
