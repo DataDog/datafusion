@@ -179,6 +179,30 @@ impl RecordBatchMemoryCounter {
         total_size
     }
 
+    /// Returns the incremental memory `count_batch` would return for `batch`
+    /// without recording the batch's buffer addresses.
+    ///
+    /// Use this to evaluate a prospective charge before committing to it (for
+    /// example, before growing a memory reservation): a batch whose retention
+    /// ultimately fails or goes to disk must never mutate this counter, or later
+    /// batches sharing its backing buffers would silently under-charge.
+    pub fn peek_batch(&self, batch: &RecordBatch) -> usize {
+        let mut scratch = HashSet::new();
+        let mut total_size = 0;
+
+        for array in batch.columns() {
+            let array_data = array.to_data();
+            peek_array_data_memory_size(
+                &array_data,
+                &self.counted_buffers,
+                &mut scratch,
+                &mut total_size,
+            );
+        }
+
+        total_size
+    }
+
     /// Total memory of the unique buffers of all batches counted so far.
     pub fn memory_usage(&self) -> usize {
         self.memory_usage
@@ -207,6 +231,35 @@ fn count_array_data_memory_size(
     // Count all children `ArrayData` recursively
     for child in array_data.child_data() {
         count_array_data_memory_size(child, counted_buffers, total_size);
+    }
+}
+
+/// Mirror of [`count_array_data_memory_size`] that never records buffer
+/// addresses: buffers already counted historically contribute nothing, and
+/// buffers seen multiple times within this batch count exactly once.
+fn peek_array_data_memory_size(
+    array_data: &ArrayData,
+    counted_buffers: &HashSet<NonZero<usize>>,
+    scratch: &mut HashSet<NonZero<usize>>,
+    total_size: &mut usize,
+) {
+    for buffer in array_data.buffers() {
+        if !counted_buffers.contains(&buffer.data_ptr().addr())
+            && scratch.insert(buffer.data_ptr().addr())
+        {
+            *total_size += buffer.capacity();
+        }
+    }
+
+    if let Some(null_buffer) = array_data.nulls() {
+        let addr = null_buffer.inner().inner().data_ptr().addr();
+        if !counted_buffers.contains(&addr) && scratch.insert(addr) {
+            *total_size += null_buffer.inner().inner().capacity();
+        }
+    }
+
+    for child in array_data.child_data() {
+        peek_array_data_memory_size(child, counted_buffers, scratch, total_size);
     }
 }
 
@@ -357,6 +410,109 @@ mod record_batch_tests {
         let deduped: usize = slices.iter().map(|slice| counter.count_batch(slice)).sum();
         assert_eq!(deduped, get_record_batch_memory_size(&batch));
         assert_eq!(counter.memory_usage(), get_record_batch_memory_size(&batch));
+    }
+
+    #[test]
+    fn test_record_batch_memory_counter_peek_matches_next_count() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ints", DataType::Int32, true),
+            Field::new("float64", DataType::Float64, false),
+        ]));
+
+        let int_array = Int32Array::from(vec![Some(1), Some(2), None, Some(4)]);
+        let float64_array = Float64Array::from(vec![1.0, 2.0, 3.0, 4.0]);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(int_array), Arc::new(float64_array)],
+        )
+        .unwrap();
+
+        let mut counter = RecordBatchMemoryCounter::new();
+        // Peek of a fresh batch equals its `get_record_batch_memory_size` and
+        // equals what the next `count_batch` returns.
+        assert_eq!(
+            counter.peek_batch(&batch),
+            get_record_batch_memory_size(&batch)
+        );
+        let counted = counter.count_batch(&batch);
+        assert_eq!(counted, get_record_batch_memory_size(&batch));
+
+        // A second peek of the same batch now dedups to zero against the
+        // counted buffers.
+        assert_eq!(counter.peek_batch(&batch), 0);
+        assert_eq!(counter.count_batch(&batch), 0);
+        assert_eq!(counter.memory_usage(), get_record_batch_memory_size(&batch));
+    }
+
+    #[test]
+    fn test_record_batch_memory_counter_peek_does_not_mutate() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ints",
+            DataType::Int32,
+            false,
+        )]));
+
+        let int_array = Int32Array::from(vec![1, 2, 3, 4, 5, 6]);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(int_array)]).unwrap();
+        let slices = [batch.slice(0, 2), batch.slice(2, 2), batch.slice(4, 2)];
+        let full_size = get_record_batch_memory_size(&batch);
+
+        let mut counter = RecordBatchMemoryCounter::new();
+        // Repeated peeks never record buffer addresses: each peek keeps
+        // reporting the batch's full incremental bytes, and counting the
+        // slices afterwards still charges the shared buffer exactly once.
+        for _ in 0..3 {
+            for slice in &slices {
+                assert_eq!(counter.peek_batch(slice), full_size);
+            }
+        }
+        assert_eq!(counter.memory_usage(), 0);
+        let deduped: usize = slices.iter().map(|slice| counter.count_batch(slice)).sum();
+        assert_eq!(deduped, full_size);
+        assert_eq!(counter.memory_usage(), full_size);
+    }
+
+    #[test]
+    fn test_record_batch_memory_counter_peek_dedups_within_one_batch() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("slice1", DataType::Int32, true),
+            Field::new("slice2", DataType::Int32, true),
+        ]));
+
+        // Both columns (including their shared validity buffers) are
+        // zero-copy slices of one backing array, so a single peek must count
+        // the shared buffers exactly once rather than once per column.
+        let original = Int32Array::from(vec![Some(1), Some(2), None, Some(4)]);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(original.slice(0, 3)),
+                Arc::new(original.slice(1, 3)),
+            ],
+        )
+        .unwrap();
+
+        let single = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("ints", DataType::Int32, true)])),
+            vec![Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(2),
+                None,
+                Some(4),
+            ]))],
+        )
+        .unwrap();
+
+        let mut counter = RecordBatchMemoryCounter::new();
+        assert_eq!(
+            counter.peek_batch(&batch),
+            get_record_batch_memory_size(&single),
+            "intra-batch duplicate buffers must be deduped by a single peek"
+        );
+        assert_eq!(
+            counter.count_batch(&batch),
+            get_record_batch_memory_size(&single)
+        );
     }
 
     #[test]

@@ -103,6 +103,7 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
     "fs",
     "parking_lot",
+    "test-util",
 ] }
 
 [[bench]]
