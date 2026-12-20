@@ -25,8 +25,8 @@ an Iceberg `binary` column.
 
 ## Java
 
-The fixture generator uses `org.apache.datasketches:datasketches-java:6.2.0`.
-Put that artifact and its `datasketches-memory` dependency on the classpath.
+Use `org.apache.datasketches:datasketches-java:6.2.0` and its
+`datasketches-memory` dependency.
 
 ```java
 var filter = BloomFilterBuilder.createByAccuracy(1_000, 0.01);
@@ -72,13 +72,3 @@ The first two SQL statements set up the extension. Later sessions can use
 `LOAD datasketches FROM query.farm` after registering the repository. Size the
 filter for the expected distinct key count. The query returns the payload
 directly in memory.
-
-## Test fixtures
-
-Run the Java generator with the Maven artifacts on the classpath. The SQL logic
-test embeds its first two non-empty v1 images. The third is the compact empty
-image used in the SQL documentation.
-
-```sh
-java --class-path 'lib/*' DataSketchesBloomFixture.java
-```
