@@ -14,6 +14,8 @@ pub mod arrow_try_cast;
 pub mod arrowtypeof;
 pub mod cast_to_type;
 pub mod coalesce;
+#[cfg(target_endian = "little")]
+pub mod datasketches_bloom_v1_might_contain;
 pub mod expr_ext;
 pub mod file_row_index;
 pub mod getfield;
@@ -50,6 +52,11 @@ make_udf_function!(getfield::GetFieldFunc, get_field);
 make_udf_function!(coalesce::CoalesceFunc, coalesce);
 make_udf_function!(greatest::GreatestFunc, greatest);
 make_udf_function!(least::LeastFunc, least);
+#[cfg(target_endian = "little")]
+make_udf_function!(
+    datasketches_bloom_v1_might_contain::DatasketchesBloomV1MightContainFunc,
+    datasketches_bloom_v1_might_contain
+);
 make_udf_function!(union_extract::UnionExtractFunc, union_extract);
 make_udf_function!(union_tag::UnionTagFunc, union_tag);
 make_udf_function!(version::VersionFunc, version);
@@ -60,6 +67,9 @@ make_udf_function!(file_row_index::FileRowIndexFunc, file_row_index);
 make_udf_function!(input_file_name::InputFileNameFunc, input_file_name);
 
 pub mod expr_fn {
+    #[cfg(target_endian = "little")]
+    crate::export_functions!(single datasketches_bloom_v1_might_contain, "Tests a BIGINT against an Apache DataSketches Bloom filter v1", filter key);
+
     use datafusion_expr::{Expr, Literal};
 
     export_functions!((
@@ -191,6 +201,8 @@ pub fn functions() -> Vec<Arc<ScalarUDF>> {
         coalesce(),
         greatest(),
         least(),
+        #[cfg(target_endian = "little")]
+        datasketches_bloom_v1_might_contain(),
         union_extract(),
         union_tag(),
         version(),

@@ -161,6 +161,7 @@ datafusion-session = { path = "datafusion/session", version = "56.0.0" }
 datafusion-spark = { path = "datafusion/spark", version = "56.0.0" }
 datafusion-sql = { path = "datafusion/sql", version = "56.0.0" }
 datafusion-substrait = { path = "datafusion/substrait", version = "56.0.0" }
+datasketches = { version = "0.7.1", default-features = false, features = ["bloom"] }
 
 doc-comment = "0.3"
 env_logger = "0.11"

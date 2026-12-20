@@ -5828,6 +5828,7 @@ union_tag(union_expression)
 - [arrow_try_cast](#arrow_try_cast)
 - [arrow_typeof](#arrow_typeof)
 - [cast_to_type](#cast_to_type)
+- [datasketches_bloom_v1_might_contain](#datasketches_bloom_v1_might_contain)
 - [file_row_index](#file_row_index)
 - [get_field](#get_field)
 - [input_file_name](#input_file_name)
@@ -6011,6 +6012,34 @@ cast_to_type(expression, reference)
 +-----+
 | 3.0 |
 +-----+
+```
+
+### `datasketches_bloom_v1_might_contain`
+
+Tests a signed BIGINT against a serialized [Apache DataSketches Bloom filter](https://docs.rs/datasketches/latest/datasketches/bloom/index.html) with serialization version 1. Returns false when definitely absent and true when possibly present.
+
+Insert signed 64-bit keys using the native long or i64 update API. Store the serialized bytes directly in a binary column, for example with Java's `BloomFilter.toByteArray()` or Rust's `BloomFilter::serialize()`.
+
+NULL inputs return NULL. Invalid non-NULL filters return an error even when the key is NULL. The filter can be Binary, LargeBinary, or BinaryView, including values read from a MAP<STRING, BINARY> column.
+
+```sql
+datasketches_bloom_v1_might_contain(filter, key)
+```
+
+#### Arguments
+
+- **filter**: A serialized Apache DataSketches Bloom filter v1.
+- **key**: The signed BIGINT to probe, inserted as a signed 64-bit integer by the producer.
+
+#### Example
+
+```sql
+> select datasketches_bloom_v1_might_contain(decode('030115040600000029230000000000000400000000000000', 'hex'), 42::BIGINT) as present;
++---------+
+| present |
++---------+
+| false   |
++---------+
 ```
 
 ### `file_row_index`

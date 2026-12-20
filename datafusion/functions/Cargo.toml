@@ -91,6 +91,9 @@ regex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
 
+[target.'cfg(target_endian = "little")'.dependencies]
+datasketches = { workspace = true }
+
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
 criterion = { workspace = true }
